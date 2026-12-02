@@ -257,6 +257,24 @@ def num(value: Any) -> Any:
     return f
 
 
+def parse_dt_nonzero(value: Any) -> Optional[datetime]:
+    """parse_dt 的变体：epoch 0 / 空串 视为缺失（引擎用 0 作哨兵值）。"""
+    if isinstance(value, (int, float)):
+        return parse_dt(value) if value > 0 else None
+    s = str(value or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", s) and float(s) <= 0:
+        return None
+    return parse_dt(s)
+
+
+def bare_symbol(value: Any) -> str:
+    """纯交易对：BTCUSDT / binance/crypto_perpetual/BTCUSDT → BTCUSDT。"""
+    s = str(value or "").strip().strip("/")
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    return s.upper()
+
+
 def parse_runtime(runtime: str, symbol_hint: str = "") -> Tuple[str, str, Optional[str]]:
     """sar_supertrend_4H_3_BTCUSDT_LIVE -> (sar_supertrend_4H_3, BTCUSDT, live)。"""
     name = (runtime or "").strip()
@@ -360,15 +378,18 @@ def yaml_params(text: str) -> Dict[str, Any]:
 # ────────────────────────────────────────────────────────────────────
 # 实盘侧：replay_data/{day}
 # ────────────────────────────────────────────────────────────────────
+_ENTRY_FLOOR = datetime.min.replace(tzinfo=UTC)
+
+
 @dataclass
 class LivePosition:
     position_id: str
     runtime: str
     symbol: str
     side: str                              # long / short
-    entry_time: datetime
+    entry_time: Optional[datetime]
     exit_time: Optional[datetime]
-    entry_price: float
+    entry_price: Optional[float]
     exit_price: Optional[float]
     qty: float
     max_pnl_pct: float
@@ -400,32 +421,36 @@ class LiveBundle:
         elif pos.is_closed and not old.is_closed:
             self.positions[pos.position_id] = pos
         elif pos.is_closed and old.is_closed:
-            if (pos.exit_time or pos.entry_time) >= (old.exit_time or old.entry_time):
+            if (pos.exit_time or pos.entry_time or _ENTRY_FLOOR) >= (old.exit_time or old.entry_time or _ENTRY_FLOOR):
                 self.positions[pos.position_id] = pos
 
 
 def _mk_closed_pos(payload: Dict[str, Any], runtime_hint: str = "") -> Optional[LivePosition]:
     """history_position（扁平行或 payload_json）→ 已平仓仓位。"""
     runtime = payload.get("strategy_name") or runtime_hint
-    symbol = (payload.get("symbol") or "").upper()
-    entry_time = parse_dt(payload.get("entry_time"))
+    symbol = bare_symbol(payload.get("symbol"))
+    entry_time = parse_dt_nonzero(payload.get("entry_time")) or parse_dt_nonzero(payload.get("entry_timestamp"))
     exit_time = parse_dt(payload.get("exit_time"))
     entry_price = to_float(payload.get("entry_price"))
-    if not runtime or not symbol or entry_time is None or entry_price is None:
+    # external_close 等路径可能缺 entry_time/entry_price：只要 runtime+symbol(+exit) 齐全就保留，
+    # 有值的字段照常计算，缺失的置空，避免整笔已平仓被丢弃。
+    if not runtime or not symbol or (entry_time is None and exit_time is None):
         return None
     side = (payload.get("position_type") or payload.get("side") or "").lower()
     if side not in ("long", "short"):
         side = "long" if side in ("buy", "1", "") else "short"
-    pid = payload.get("position_id") or f"{runtime}_{symbol}_{int(entry_time.timestamp())}"
+    pid = payload.get("position_id") or (
+        f"{runtime}_{symbol}_{int(entry_time.timestamp())}" if entry_time else
+        f"{runtime}_{symbol}_{int(exit_time.timestamp())}")
     entry_size = to_float(payload.get("entry_size"), 0.0) or 0.0
     exit_size = to_float(payload.get("exit_size"))
     size = exit_size if exit_size else entry_size
     exit_price = to_float(payload.get("exit_price"))
     pnl_pct = to_float(payload.get("pnl_pct"))
-    if pnl_pct is None and exit_price is not None:
+    if pnl_pct is None and entry_price is not None and exit_price is not None:
         pnl_pct = pnl_pct_of(entry_price, exit_price, side)
     pnl_amount = to_float(payload.get("pnl"))
-    if pnl_amount is None and exit_price is not None:
+    if pnl_amount is None and entry_price is not None and exit_price is not None:
         pnl_amount = pnl_amount_of(entry_price, exit_price, size, side)
     return LivePosition(
         position_id=pid, runtime=runtime, symbol=symbol, side=side,
@@ -443,8 +468,8 @@ def _mk_open_pos(payload: Dict[str, Any], runtime_hint: str = "") -> Optional[Li
     """state/{day}/position.csv deleted=0：日终仍在场的仓位。"""
     state = payload.get("state") or {}
     runtime = payload.get("strategy_name") or runtime_hint
-    symbol = (state.get("symbol") or "").upper()
-    entry_time = parse_dt(state.get("entry_time"))
+    symbol = bare_symbol(state.get("symbol"))
+    entry_time = parse_dt_nonzero(state.get("entry_time")) or parse_dt_nonzero(state.get("entry_timestamp"))
     entry_price = to_float(state.get("entry_price"))
     if not runtime or not symbol or entry_time is None or entry_price is None:
         return None
@@ -1293,7 +1318,7 @@ class DayBuilder:
                         total_trades += 1
                         amt = pos.pnl_amount
                         if amt is None:
-                            amt = (pos.pnl_pct or 0.0) / 100.0 * pos.entry_price * pos.qty
+                            amt = (pos.pnl_pct or 0.0) / 100.0 * (pos.entry_price or 0.0) * pos.qty
                         total_pnl_amount += amt
                         if amt > 0:
                             winning += 1
@@ -1514,7 +1539,8 @@ class DayBuilder:
             bundle = next(b for s_, b in items if s_ == symbol)
             lev = self.leverage_for(strategy, bundle.runtime)
             display = bundle.source_strategy if bundle.source_strategy != strategy else strategy
-            positions = sorted(bundle.positions.values(), key=lambda p: p.entry_time)
+            positions = sorted(bundle.positions.values(),
+                               key=lambda p: p.entry_time or p.exit_time or _ENTRY_FLOOR)
             for i, pos in enumerate(positions, 1):
                 row: Dict[str, Any] = {
                     "schema_version": SCHEMA_VERSION, "data_day": self.day,
@@ -1525,7 +1551,8 @@ class DayBuilder:
                     "position_id": f"{strategy}-{symbol}-LIVE-P{i}",
                     "side": pos.side, "status": "CLOSED" if pos.is_closed else "OPEN",
                     "qty": num(pos.qty),
-                    "entry_time": fmt_z(pos.entry_time), "entry_price": num(pos.entry_price),
+                    "entry_time": fmt_z(pos.entry_time) if pos.entry_time else "",
+                    "entry_price": num(pos.entry_price) if pos.entry_price is not None else "",
                     "exit_time": fmt_z(pos.exit_time) if pos.exit_time else "",
                     "exit_price": num(pos.exit_price) if pos.exit_price is not None else "",
                     "realized_pnl": num(pos.pnl_amount) if pos.is_closed else 0,
