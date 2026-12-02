@@ -22,7 +22,9 @@
 """
 
 import argparse
+import csv
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +32,27 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
+from typing import Optional
+
+# 实盘 runtime 名 → 策略族名：sa_1m_3_BTCUSDT_LIVE → sa（去掉 mode 后缀、周期-杠杆段与代币段）
+MODE_SUFFIX_RE = re.compile(r"_(LIVE|PAPER(?:_TRADING)?|SMOKING|BACKTEST|PROD|PRODUCTION)$", re.I)
+TIMEFRAME_RE = re.compile(r"(?:_\d+[A-Za-z]+_\d+)+$")
+QUOTE_SUFFIXES = ("FDUSD", "BUSD", "USDT", "USDC", "TUSD", "USD")
+STRATEGY_NAME_RE = re.compile(r'\\?"strategy_name\\?"\\s*:\\s*\\?"([^"\\\\]+)')
+
+
+def family_of_runtime(runtime: str) -> str:
+    """runtime → 策略族名：依次去 mode 后缀、尾部代币段、周期-杠杆段。
+
+    顺序必须「先代币、后周期」：代币段总在末尾，周期段(_1m_3)在代币前。
+    """
+    name = (runtime or "").strip()
+    name = MODE_SUFFIX_RE.sub("", name)
+    parts = name.split("_")
+    if len(parts) > 1 and parts[-1].upper().endswith(QUOTE_SUFFIXES) and len(parts[-1]) >= 5:
+        name = "_".join(parts[:-1])
+    name = TIMEFRAME_RE.sub("", name)
+    return name
 
 # config 顶层 model 分组
 MODEL_KEYS = ["product", "paper", "smoking"]
@@ -75,6 +98,7 @@ def iter_strategies(config):
     """遍历所有 model 下的策略，yield (策略名, 策略文件夹, lang)
 
     lang 自动检测：config 中显式指定 lang 优先，否则通过 detect_lang() 自动判断。
+    folder：代码快照目录名，缺省 path 的 basename；与 sync-exee.py 同口径。
     """
     for model in MODEL_KEYS:
         strategies = config.get(model) or {}
@@ -83,7 +107,8 @@ def iter_strategies(config):
         for name, cfg in strategies.items():
             if isinstance(cfg, dict) and cfg.get("path"):
                 lang = cfg.get("lang") or detect_lang(cfg["path"])
-                yield name, Path(cfg["path"]).name or name, lang
+                folder = (cfg.get("folder") or Path(cfg["path"]).name or name)
+                yield name, folder, lang
 
 
 def ensure_venv(proj_dir):
@@ -143,41 +168,88 @@ def collect_strategy_symbols(proj_dir):
     return strat_names, sym_list
 
 
+def collect_live_families(replay_data_day):
+    """从实盘快照数据里提取策略族名（如 saj_supertrend_1m_3_BTCUSDT_LIVE → saj_supertrend）。
+
+    优先用 history_positions 的 runtime 目录名，其次扫 state/{day}/signal.csv 的
+    strategy_name 字段。返回小写集合；无数据时返回空集合（调用方回落为不过滤）。
+    """
+    families = set()
+    if not replay_data_day.is_dir():
+        return families
+    for proj in sorted(p for p in replay_data_day.iterdir() if p.is_dir()):
+        state_root = proj / "data" / "state"
+        hist_root = state_root / "history_positions"
+        names = []
+        if hist_root.is_dir():
+            names += [p.name for p in hist_root.iterdir() if p.is_dir()]
+        day_dir = state_root / replay_data_day.name
+        if day_dir.is_dir():
+            for f in sorted(day_dir.glob("*.csv")):
+                try:
+                    with open(f, "r", encoding="utf-8-sig", newline="") as fh:
+                        for row in csv.DictReader(fh):
+                            raw = row.get("payload_json") or ""
+                            m = STRATEGY_NAME_RE.search(raw)
+                            if m:
+                                names.append(m.group(1))
+                except (OSError, csv.Error):
+                    continue
+        for n in names:
+            fam = family_of_runtime(n)
+            if fam:
+                families.add(fam.lower())
+    return families
+
+
 def collect_symbols_rust(proj_dir, klines_dir=None):
     """扫描 Rust 快照配置，返回 (strategies, symbols)
 
-    Rust 配置结构：config/{strategy}/example.yaml 或 config/{strategy}/{SYMBOL}.yaml
-    代币在配置的 symbols 列表中。
+    兼容两种配置形态：
+    - 新版横截面：config/{strategy}/strategy.yaml（strategy_type + universe），
+      strategies 返回**目录名**（回测以 --config config/{dir}/strategy.yaml 调用）；
+    - 旧版：config/{strategy}/example.yaml 或 {SYMBOL}.yaml（symbols 列表）。
     """
     config_dir = proj_dir / "config"
     if not config_dir.is_dir():
         return [], []
 
-    # 每个策略目录 → (策略名, 该目录代币, 是否存在 {SYMBOL}.yaml)
+    # 每个策略目录 → (回测标识, 该目录代币, 是否横截面/是否可用)
     candidates = []
     for sub in sorted(config_dir.iterdir()):
         if not sub.is_dir() or sub.name.startswith("_"):
             continue
         strat_name = None
         syms = []
-        has_symbol_files = False
+        usable = False
+        is_crosssec = False
         for yaml_file in sorted(sub.glob("*.yaml")):
             if yaml_file.name.startswith("_"):
                 continue
-            # {SYMBOL}.yaml 文件名模式：stem 即代币（如 AG.yaml/AU.yaml）
             stem = yaml_file.stem.upper()
-            if stem != "EXAMPLE" and not stem.startswith("."):
-                has_symbol_files = True
-                if stem not in syms:
-                    syms.append(stem)
             try:
                 config = yaml.safe_load(yaml_file.read_text(encoding="utf-8")) or {}
             except Exception:
                 continue
-            # 单文件模式（含 strategy 字段 = 策略配置）
+            if not isinstance(config, dict):
+                continue
+            # 新版横截面配置：strategy_type + universe（--config 取该文件）
+            if config.get("strategy_type"):
+                is_crosssec = True
+                usable = True
+                strat_name = strat_name or str(config.get("strategy_type"))
+                for item in config.get("universe", []) or []:
+                    s = item.get("symbol") if isinstance(item, dict) else item
+                    if isinstance(s, str) and s.upper() not in syms:
+                        syms.append(s.upper())
+                continue
+            # 旧版：{SYMBOL}.yaml 文件名即代币
+            if stem != "EXAMPLE" and not stem.startswith("."):
+                usable = True
+                if stem not in syms:
+                    syms.append(stem)
             if "strategy" in config:
                 strat_name = config["strategy"]
-            # symbols 列表
             for sym in config.get("symbols", []):
                 if isinstance(sym, dict) and "symbol" in sym:
                     s = sym["symbol"].upper()
@@ -187,22 +259,27 @@ def collect_symbols_rust(proj_dir, klines_dir=None):
                     continue
                 if s not in syms:
                     syms.append(s)
-        # 即使没有 symbols 字段，只要目录存在就算有策略（单文件模式）
+        # 横截面：回测标识用目录名（配置路径就是 config/{dir}/strategy.yaml）
+        if is_crosssec:
+            candidates.append((sub.name, syms, True, strat_name))
+            continue
         if strat_name is None and sub.joinpath("example.yaml").is_file():
             strat_name = sub.name
-        if strat_name:
-            candidates.append((strat_name, syms, has_symbol_files))
+        if strat_name and usable:
+            candidates.append((strat_name, syms, False, strat_name))
 
-    # 优先只回测有 per-symbol 配置的策略目录；example-only 目录视为模板跳过。
-    # （一个 Rust 仓库可能同时带多个 example_* 模板，全跑会误跑模板策略）
-    selected = [c for c in candidates if c[2]] or candidates
+    # 优先只回测有可用配置的策略目录；example-only 目录视为模板跳过。
+    example_templates = [c for c in candidates if c[0].startswith("example_")]
+    selected = [c for c in candidates if c[2] and not c[0].startswith("example_")]
+    if not selected:
+        selected = [c for c in candidates if c[0] not in {t[0] for t in example_templates}] or candidates
 
     strat_names = []
     sym_set = set()
     sym_list = []
-    for strat_name, syms, _has_symbol_files in selected:
-        if strat_name not in strat_names:
-            strat_names.append(strat_name)
+    for strat_id, syms, _flag, _disp in selected:
+        if strat_id not in strat_names:
+            strat_names.append(strat_id)
         for s in syms:
             if s not in sym_set:
                 sym_set.add(s)
@@ -300,12 +377,13 @@ def ensure_backtest_profile(proj_dir, start, end, out_dir, template_path=None):
 
 
 def read_warmup_days_rust(proj_dir, strat_name):
-    """读取 Rust 策略配置的 warmup_days（缺省 0）
+    """读取 Rust 策略配置的 warmup_days（缺省 30，与引擎默认一致）
 
     供回测 start 前推：单日回放窗口会因指标预热不足而无信号，
     start 需前推 warmup 天数（end 保持回放日不变）。
+    兼容横截面 config/{dir}/strategy.yaml 与旧版 example.yaml/{SYMBOL}.yaml。
     """
-    for name in ("example.yaml", f"{strat_name}.yaml"):
+    for name in ("strategy.yaml", "example.yaml", f"{strat_name}.yaml"):
         p = Path(proj_dir) / "config" / strat_name / name
         if not p.is_file():
             continue
@@ -314,30 +392,103 @@ def read_warmup_days_rust(proj_dir, strat_name):
         except Exception:
             continue
         try:
-            return max(0, int(config.get("warmup_days", 0) or 0))
+            val = config.get("warmup_days")
+            return max(0, int(val)) if val is not None else 30
         except (TypeError, ValueError):
             return 0
-    return 0
+    return 30
+
+
+def find_engine_binary(proj_dir) -> Optional[Path]:
+    """在 target/release/ 里找回测二进制（仓内可能多个 [[bin]]，cargo run 无法自动选择）。
+
+    优先名字含 strategy 的可执行文件；target/release/*.d 每个对应一个已构建 crate 目标。
+    """
+    release = Path(proj_dir) / "target" / "release"
+    if not release.is_dir():
+        return None
+    cands = [p for p in release.glob("*.d") if not p.name.startswith("lib")]
+    exes = [release / p.stem for p in cands if (release / p.stem).is_file()]
+    pref = [e for e in exes if "strategy" in e.name.lower()]
+    if pref:
+        return pref[0]
+    real = [e for e in exes if e.name not in ("roll_build", "build")]
+    return real[0] if real else None
 
 
 def run_replay_rust(proj_dir, out_dir, start, end, strat_name, symbols, data_dir=None):
-    """执行 Rust 策略回测
+    """执行 Rust 策略回测（兼容新旧两种引擎调用）
 
-    Rust 回测通过 cargo run --release -- backtest 调用，无内置批量脚本。
-    逐个代币串行执行。
+    - 新版横截面（config/{dir}/strategy.yaml 含 strategy_type）：单次调用，
+      `--config config/{dir}/strategy.yaml`，不传 `--symbol`（引擎按 universe 多标的回测）；
+    - 旧版 per-symbol（example.yaml/{SYMBOL}.yaml）：逐代币串行，`--symbol <SYM>`。
     """
     proj_dir = Path(proj_dir).resolve()
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. 先编译
+    # 1. 先编译（复用 target/release 二进制，避免反复 cargo run 重编）
     print(f"  🔨 编译 Rust 项目...")
     r = subprocess.run(["cargo", "build", "--release"], cwd=str(proj_dir))
     if r.returncode != 0:
         print(f"  ❌ cargo build 失败")
         return False
 
-    # 2. 逐个代币执行回测
+    # 横截面配置判定：config/{dir}/strategy.yaml 存在且含 strategy_type
+    config_dir = proj_dir / "config" / strat_name
+    crosssec_cfg = config_dir / "strategy.yaml"
+    is_crosssec = False
+    if crosssec_cfg.is_file():
+        try:
+            cfg = yaml.safe_load(crosssec_cfg.read_text(encoding="utf-8")) or {}
+            is_crosssec = bool(cfg.get("strategy_type"))
+        except Exception:
+            is_crosssec = False
+
+    # 回测二进制（仓内可能多个 [[bin]]，直接用构建产物避免 cargo run 歧义）
+    exe = find_engine_binary(proj_dir)
+    if exe is None:
+        print(f"  ❌ 编译后未找到回测二进制（target/release/）")
+        return False
+
+    if is_crosssec:
+        # 横截面：单次回测，由引擎按 universe 处理多标的
+        warmup_days = read_warmup_days_rust(proj_dir, strat_name)
+        warmup_start = (datetime.strptime(start, "%Y%m%d")
+                        - timedelta(days=warmup_days)).strftime("%Y%m%d")
+        trade_end = (datetime.strptime(end, "%Y%m%d")
+                     + timedelta(days=1)).strftime("%Y%m%d")
+        print(f"  🗓 [横截面] 交易区间 {start} ~ {end}（含当日），"
+              f"预热起点 {warmup_start}（{warmup_days} 天，只加载不交易）")
+        cmd = [
+            str(exe), "backtest",
+            "--config", str(crosssec_cfg.resolve()),
+            "--start", start, "--end", trade_end,
+            "--warmup-start", warmup_start,
+            "--output-dir", str(out_dir),
+        ]
+        if data_dir:
+            cmd += ["--data-dir", str(Path(data_dir).resolve())]
+        print(f"  $ {' '.join(cmd)}")
+        r = subprocess.run(cmd, cwd=str(proj_dir))
+        if r.returncode != 0:
+            print(f"  ❌ {strat_name}: 横截面回测失败 (exit {r.returncode})")
+            return False
+        print(f"  ✅ {strat_name}: 横截面回测完成")
+        return True
+
+    # 旧版：编译后直接用二进制执行，规避 cargo run 多 bin 歧义
+    exe = find_engine_binary(proj_dir)
+    if exe is None:
+        print(f"  ❌ 编译后未找到回测二进制（target/release/）")
+        return False
+    return _run_replay_rust_legacy(proj_dir, out_dir, start, end, strat_name, symbols,
+                                   data_dir, exe)
+
+
+def _run_replay_rust_legacy(proj_dir, out_dir, start, end, strat_name, symbols,
+                             data_dir, exe):
+    """旧版 per-symbol 回测：逐代币执行。"""
     all_ok = True
     for symbol in symbols:
         # 定位配置：优先该代币的 {symbol}.yaml（启用 per-symbol 覆盖），
@@ -367,7 +518,7 @@ def run_replay_rust(proj_dir, out_dir, start, end, strat_name, symbols, data_dir
               f"预热起点 {warmup_start}（{warmup_days} 天，只加载不交易）")
 
         cmd = [
-            "cargo", "run", "--release", "--", "backtest",
+            str(exe), "backtest",
             "--config", str(config_target),
             "--symbol", symbol,
             "--start", start, "--end", trade_end,
@@ -462,6 +613,19 @@ def main():
         if lang == "rust":
             # Rust 分支
             strat_names, symbols = collect_symbols_rust(proj_dir, klines_dir=data_dir)
+            # 仅回测当日实盘运行数据里出现的策略族（避免误跑 CTP/模板等无关配置）
+            live_fams = collect_live_families(resolve_path(None, "replay_data") / day)
+            if live_fams:
+                def _matches(dir_name: str) -> bool:
+                    d = dir_name.lower()
+                    return any(f.startswith(d) for f in live_fams) or \
+                        any(d.startswith(f) for f in live_fams)
+                strat_names = [s for s in strat_names if _matches(s)]
+                if not strat_names:
+                    print(f"  ⚠ {name}: 快照配置与实盘运行策略族不匹配 "
+                          f"(live={','.join(sorted(live_fams))})，跳过")
+                    fail += 1
+                    continue
             if not strat_names or not symbols:
                 print(f"  ⚠ {name}: Rust 快照无可回测策略/代币，跳过")
                 fail += 1
@@ -469,13 +633,15 @@ def main():
             print(f"  策略: {','.join(strat_names)}")
             print(f"  代币: {','.join(symbols)}")
 
-            if run_replay_rust(proj_dir, out_dir, start, end, strat_names[0], symbols,
-                               data_dir=data_dir):
-                print(f"  ✅ {name}: 回测完成 → replay_outputs/{day}/{folder}/")
-                success += 1
-            else:
-                print(f"  ❌ {name}: 回测失败")
-                fail += 1
+            # 逐策略回测（横截面单次多标的 / 旧版逐代币，由 run_replay_rust 内部分派）
+            for strat_name in strat_names:
+                if run_replay_rust(proj_dir, out_dir, start, end, strat_name, symbols,
+                                   data_dir=data_dir):
+                    print(f"  ✅ {strat_name}: 回测完成 → replay_outputs/{day}/{folder}/")
+                    success += 1
+                else:
+                    print(f"  ❌ {strat_name}: 回测失败")
+                    fail += 1
             continue
 
         # Python 分支（现有逻辑不变）

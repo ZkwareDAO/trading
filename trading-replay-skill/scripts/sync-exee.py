@@ -91,9 +91,13 @@ def detect_lang(project_path):
 
 
 def iter_strategies(config):
-    """遍历所有 model 下的策略，yield (策略名, host, remote_path, lang)
+    """遍历所有 model 下的策略，yield (策略名, host, remote_path, lang, folder, state_path)
 
     lang 自动检测：config 中显式指定 lang 优先，否则通过 detect_lang() 自动判断。
+    folder：代码快照目录名（本地），缺省取 path 的 basename；
+            多策略共用同一仓库（一进程一策略）时显式区分。
+    state_path：运行状态根（远程，相对 path 或绝对），缺省 data/state；
+            一进程一策略、各自 --output-dir 时指向 data/{strat}/state。
     """
     for model in MODEL_KEYS:
         strategies = config.get(model) or {}
@@ -102,7 +106,9 @@ def iter_strategies(config):
         for name, cfg in strategies.items():
             if isinstance(cfg, dict) and cfg.get("path"):
                 lang = cfg.get("lang") or detect_lang(cfg["path"])
-                yield name, cfg.get("host", ""), cfg["path"], lang
+                folder = (cfg.get("folder") or Path(cfg["path"]).name or name)
+                yield (name, cfg.get("host", ""), cfg["path"], lang, folder,
+                       cfg.get("state_path"))
 
 
 def collect_symbols(snapshot_base, config=None):
@@ -164,7 +170,7 @@ def collect_symbols(snapshot_base, config=None):
     # （模板单文件配置无 symbols 字段，代币隐含在本地 K线文件名中；
     #   远程 host 无法直接扫，留待 replay 阶段兜底）
     if not symbols and config:
-        for _name, host, remote_path, _lang in iter_strategies(config):
+        for _name, host, remote_path, _lang, _folder, _state in iter_strategies(config):
             if not is_local(host):
                 continue
             klines_dir = Path(remote_path) / "data" / "klines" / "1m"
@@ -223,7 +229,7 @@ def rsync_pull(host, remote, local, excludes=None):
     return run(cmd)
 
 
-def sync_data_files(host, remote_path, local_dir, day, name, lang="python"):
+def sync_data_files(host, remote_path, local_dir, day, name, lang="python", state_path=None):
     """同步 data 指定子集
 
     Python 模板（拉整目录：目录名为 runtime 名如 DOLPHINV2_4H_2_BTCUSDT_LIVE，
@@ -246,33 +252,57 @@ def sync_data_files(host, remote_path, local_dir, day, name, lang="python"):
     本地 host 走纯本地 rsync（无 ssh）。
     """
     prefix = "" if is_local(host) else f"{host}:"
+    # 状态根：state_path 可配（相对 remote_path 或绝对）；缺省约定 data/state。
+    # 一进程一策略各自 --output-dir data/{strat} 时传 data/{strat}/state。
+    sp = (state_path or "").strip()
+    if sp.startswith("/"):
+        state_abs = sp.rstrip("/")            # 绝对：直连远端路径
+        state_rel = None
+    else:
+        state_rel = (sp or "data/state").strip("/")
+        state_abs = None
+
+    def remote_state(sub: str) -> str:
+        """拼远端状态子路径（sub 如 '{day}/signal.csv' 或 'history_positions'）。"""
+        if state_abs is not None:
+            return f"{state_abs}/{sub}"
+        return f"{remote_path}/{state_rel}/{sub}"
+
     if lang == "rust":
-        pulls = [
-            f"data/state/{day}/signal.csv",
-            f"data/state/{day}/position.csv",
-            f"data/state/{day}/history_position.csv",
-            f"data/state/{day}/stop.csv",
-            f"data/state/{day}/cooldown.csv",
-            "data/state/history_positions",
+        remote_files = [
+            (f"{day}/signal.csv", f"{day}/signal.csv"),
+            (f"{day}/position.csv", f"{day}/position.csv"),
+            (f"{day}/history_position.csv", f"{day}/history_position.csv"),
+            (f"{day}/stop.csv", f"{day}/stop.csv"),
+            (f"{day}/cooldown.csv", f"{day}/cooldown.csv"),
+            ("history_positions", "history_positions"),
         ]
     else:
-        pulls = [
-            "data/signals",
-            "data/positions",
-            "data/history_positions",
+        remote_files = [
+            ("data/signals", "data/signals"),
+            ("data/positions", "data/positions"),
+            ("data/history_positions", "data/history_positions"),
         ]
     ok = True
-    for rel in pulls:
-        local_target = local_dir / Path(rel).parent
+    for remote_sub, local_sub in remote_files:
+        # 本地落盘统一为 data/state/**（Rust）或 data/**（Python），
+        # 与远端 state_path 指定无关，下游布局保持稳定。
+        if lang == "rust":
+            local_target = local_dir / "data" / "state" / local_sub
+            if local_sub != "history_positions":
+                local_target = local_target.parent
+        else:
+            local_target = local_dir / Path(local_sub).parent
         local_target.mkdir(parents=True, exist_ok=True)
         cmd = ["rsync", "-az", "--ignore-missing-args"]
         if not is_local(host):
             cmd += ["-e", "ssh -o StrictHostKeyChecking=accept-new"]
-        cmd += [f"{prefix}{remote_path}/{rel}", f"{local_target}/"]
+        src = remote_state(remote_sub) if lang == "rust" else f"{remote_path}/{remote_sub}"
+        cmd += [f"{prefix}{src}", f"{local_target}/"]
         print(f"  $ {' '.join(cmd)}")
         r = subprocess.run(cmd)
         # positions 等目录，缺失才告警；单日 csv 缺失可接受
-        if r.returncode != 0 and not rel.endswith(".csv"):
+        if r.returncode != 0 and not remote_sub.endswith(".csv"):
             ok = False
     return ok
 
@@ -312,51 +342,58 @@ def main():
 
     print(f"=== sync-exee 开始，日期 {day} ===")
 
-    seen = set()
+    seen_data = set()          # 已占用的 replay_data 目录（一仓库多策略时按配置名另立）
+    done_paths = set()         # 已同步过的代码源（同一仓库多策略共享快照）
     success, fail = 0, 0
-    for name, host, remote_path, lang in iter_strategies(config):
-        folder = Path(remote_path).name or name
+    for name, host, remote_path, lang, folder, state_path in iter_strategies(config):
         local_dir = snapshot_base / folder
-
-        # 同一日期下策略文件夹名需唯一（不同 model 同名时靠 path basename 区分）
-        if folder in seen:
-            print(f"⚠ 策略 {name}: 快照目录 {folder} 已被占用，跳过"
-                  f"（请保证各策略 path 的 basename 唯一）")
-            continue
-        seen.add(folder)
+        data_folder = folder
 
         print(f"\n--- {name} → snapshot/{day}/{folder}/ ---")
-        print(f"  源: {host or '(本地)'}:{remote_path} [lang={lang}]")
+        print(f"  源: {host or '(本地)'}:{remote_path} [lang={lang}]"
+              f"{' state=' + state_path if state_path else ''}")
         if not host:
             print(f"  ⚠ {name}: 缺少 host，跳过")
             fail += 1
             continue
 
-        # 临时目录，成功后原子移动到最终位置
-        tmp_dir = snapshot_base / f".tmp-{folder}"
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir)
-        tmp_dir.mkdir(parents=True, exist_ok=True)
+        # 同一仓库（path）多策略：代码快照只拉一次，后续策略复用
+        if remote_path in done_paths and local_dir.is_dir():
+            print(f"  代码快照已存在，复用（同仓库多策略）")
+        else:
+            # 临时目录，成功后原子移动到最终位置
+            tmp_dir = snapshot_base / f".tmp-{folder}"
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        # 步骤 2: 拉取代码（排除产物/venv/data；Rust 排除 target/）
-        excludes = list(EXCLUDE_DIRS)
-        if lang == "rust" and "target" not in excludes:
-            excludes.append("target")
-        if not rsync_pull(host, remote_path, tmp_dir, excludes=excludes):
-            print(f"  ❌ {name}: 代码同步失败")
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            fail += 1
-            continue
+            # 步骤 2: 拉取代码（排除产物/venv/data；Rust 排除 target/）
+            excludes = list(EXCLUDE_DIRS)
+            if lang == "rust" and "target" not in excludes:
+                excludes.append("target")
+            if not rsync_pull(host, remote_path, tmp_dir, excludes=excludes):
+                print(f"  ❌ {name}: 代码同步失败")
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                fail += 1
+                continue
 
-        # 步骤 3: 拉取 data 指定子集 → replay_data/{day}/{folder}/data/
-        data_dir = data_base / folder
-        sync_data_files(host, remote_path, data_dir, day, name, lang=lang)
+            # 原子移动到最终位置
+            if local_dir.exists():
+                shutil.rmtree(local_dir)
+            tmp_dir.rename(local_dir)
+            done_paths.add(remote_path)
+            print(f"  ✅ {name}: 已备份到 snapshot/{day}/{folder}/")
 
-        # 步骤 4: 原子移动到最终位置
-        if local_dir.exists():
-            shutil.rmtree(local_dir)
-        tmp_dir.rename(local_dir)
-        print(f"  ✅ {name}: 已备份到 snapshot/{day}/{folder}/")
+        # 数据目录去重：同 folder 下多条策略各自有自己的 state（一进程一策略）时，
+        # 落 replay_data/{day}/{folder}（首条）/ {配置名}（后续），避免互相覆盖。
+        if data_folder in seen_data:
+            data_folder = name
+        seen_data.add(data_folder)
+
+        # 步骤 3: 拉取 data 指定子集 → replay_data/{day}/{data_folder}/data/
+        data_dir = data_base / data_folder
+        sync_data_files(host, remote_path, data_dir, day, name, lang=lang,
+                        state_path=state_path)
         success += 1
 
     # 步骤 5: 扫描快照收集代币去重 → 生成 symbols.yaml
