@@ -715,8 +715,29 @@ def assign_batches(runs: List[Run], gap_seconds: int) -> None:
             run.batch_id = f"{run.run_date}-{batch_first_stamp[-6:-2]}"
 
 
+def run_symbols_engine(symbol_dir: Path) -> List[str]:
+    """横截面回测（单目录多标的）→ 从 engine/state/history_positions/{...}_{SYMBOL}_BACKTEST/ 提取标的。"""
+    hist_root = symbol_dir / "engine" / "state" / "history_positions"
+    if not hist_root.is_dir():
+        return []
+    out: List[str] = []
+    for p in sorted(hist_root.iterdir()):
+        if not p.is_dir():
+            continue
+        _family, sym, _mode = parse_runtime(p.name, "")
+        if sym and sym.upper() not in out:
+            out.append(sym.upper())
+    return out
+
+
 def discover_runs(day: str, replay_outputs: Path) -> List[Run]:
-    """扫描 {day}/{项目}/…/{strategy}/{run_date}/{HHMMSS}/{SYMBOL}/backtest_result.json。"""
+    """扫描 {day}/{项目}/…/{strategy}/{run_date}/{HHMMSS}/{SYMBOL}/backtest_result.json。
+
+    兼容两种引擎产物布局：
+    - 旧：每目录一个标的（`{SYMBOL}` 即目录名）；
+    - 新：横截面回测单目录多标的，标的名藏在 engine/state/history_positions/ 下，
+      按 runtime 拆成多标的 Run（symbol 从 runtime 名解析）。
+    """
     base = replay_outputs / day
     runs: List[Run] = []
     if not base.is_dir():
@@ -764,10 +785,15 @@ def discover_runs(day: str, replay_outputs: Path) -> List[Run]:
             run_stamp = f"{run_date}T{run_time}"
         else:
             run_stamp = run_date
-        key = (strategy, symbol, run_stamp)
-        if key in seen:
-            continue
-        seen.add(key)
+
+        # 标的口径：横截面回测（单目录多标的）→ engine/history_positions 解析出的多个 symbol；
+        # 否则沿用目录名（旧布局一目录一标的）。
+        engine_symbols = run_symbols_engine(symbol_dir)
+        if engine_symbols:
+            symbols = engine_symbols
+        else:
+            symbols = [symbol]
+
         result = load_json(result_path, {})
         if not isinstance(result, dict):
             continue
@@ -778,8 +804,13 @@ def discover_runs(day: str, replay_outputs: Path) -> List[Run]:
                 config_text = cfg.read_text(encoding="utf-8")
             except OSError:
                 pass
-        runs.append(Run(strategy=strategy, symbol=symbol, run_date=run_date,
-                        run_stamp=run_stamp, dir=symbol_dir, result=result,
+        for symbol in symbols:
+            key = (strategy, symbol, run_stamp)
+            if key in seen:
+                continue
+            seen.add(key)
+            runs.append(Run(strategy=strategy, symbol=symbol, run_date=run_date,
+                            run_stamp=run_stamp, dir=symbol_dir, result=result,
                         config_text=config_text, source_strategy=source_strategy))
     # 无成交的 run 可能拿不到任何 runtime 目录（engine/ 只有 state/），
     # 用同一 source_strategy 下已解析出的族名回填，避免出现
@@ -797,16 +828,29 @@ def discover_runs(day: str, replay_outputs: Path) -> List[Run]:
 
 
 def read_run_positions(run: Run) -> List[Dict[str, Any]]:
-    """回测全区间已平仓仓位（engine/state/history_positions/**/*.csv 扁平列）。"""
+    """回测全区间已平仓仓位（engine/state/history_positions/**/*.csv 扁平列）。
+
+    横截面回测单目录多标的：只取与 run.symbol 匹配的 runtime 子目录，
+    否则同一 run.dir 的多个标的 Run 会各自读回全部仓位。
+    """
     rows: List[Dict[str, Any]] = []
     seen: set = set()
     hist_root = run.dir / "engine" / "state" / "history_positions"
-    files: List[Path] = sorted(p for p in hist_root.rglob("*.csv")) if hist_root.is_dir() else []
+    files: List[Path] = []
+    if hist_root.is_dir():
+        for sub in sorted(p for p in hist_root.iterdir() if p.is_dir()):
+            _family, sub_sym, _mode = parse_runtime(sub.name, "")
+            if sub_sym and sub_sym.upper() != run.symbol.upper():
+                continue
+            files.extend(sorted(sub.rglob("*.csv")))
     for path in files:
         for row in read_csv_rows(path):
             entry_time = parse_dt(row.get("entry_time"))
             exit_time = parse_dt(row.get("exit_time"))
             if entry_time is None or exit_time is None:
+                continue
+            row_sym = (row.get("symbol") or "").upper()
+            if row_sym and row_sym != run.symbol.upper():
                 continue
             pid = row.get("position_id") or ""
             key = pid or (entry_time, exit_time, row.get("entry_price"), row.get("exit_price"))
@@ -847,7 +891,11 @@ def read_run_signals(run: Run) -> List[Dict[str, Any]]:
     files: List[Path] = []
     signals_dir = run.dir / "engine" / "signals"
     if signals_dir.is_dir():
-        files.extend(sorted(signals_dir.glob("*/signal.csv")))
+        for sub in sorted(p for p in signals_dir.iterdir() if p.is_dir()):
+            _family, sub_sym, _mode = parse_runtime(sub.name, "")
+            if sub_sym and sub_sym.upper() != run.symbol.upper():
+                continue
+            files.extend(sorted(sub.glob("signal.csv")))
     for path in files:
         for row in read_csv_rows(path):
             sid = row.get("signal_id") or ""
