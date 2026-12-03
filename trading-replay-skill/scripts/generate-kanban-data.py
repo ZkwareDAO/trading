@@ -495,11 +495,10 @@ def _live_signal(row: Dict[str, str], payload: Dict[str, Any], day: str,
         return None
     intent = payload.get("intent") or {}
     ts = parse_dt(intent.get("created_event_time")) or parse_dt(row.get("created_at_ms"))
-    updated = (parse_dt(row.get("updated_at_ms"))
-               or parse_dt(row.get("created_at_ms")) or ts)
-    # state/{day}/signal.csv 会带上前一日创建、当日才成交/重试的信号。
-    # 不能只按 created 日期过滤，否则跨日成交的信号会被丢掉（含“有信号无成交”）。
-    if ts is None or (day_of(ts) != day and day_of(updated) != day):
+    # 只按业务事件时间归属当日。行级 created_at/updated_at 是快照持久化时间戳：
+    # 引擎重启/整表重写会把这些行刷成当日，按 updated 过滤会把旧信号搬进当日看板，
+    # 造成 signal_time 与 data_day 不符、以及“实盘有回测无”的假失配。
+    if ts is None or day_of(ts) != day:
         return None
     side, action = action_from(intent.get("kind") or "", intent.get("direction") or "")
     if not action:

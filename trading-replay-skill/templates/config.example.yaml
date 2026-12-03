@@ -2,6 +2,17 @@
 # {frontend_data_dir}/{YYYYMMDD}/...；留空则跳过 Phase 7
 frontend_data_dir: ""
 
+# 实盘信号含未成交状态（可选，默认 false）。为 true 时把 created/validated/
+# submitted/accepted/rejected/failed 等非 filled 信号也写入看板 live_signals.csv，
+# 用于排查“信号已发出但没成交”的执行链问题；默认只展示 filled。
+frontend_include_unfilled: false
+
+# 强制纳入回测的 Rust 策略目录（可选，极端兜底）。默认只回测当日确实在跑的
+# 策略族（组合账本 + 运行留痕自动识别）；仅当某在跑策略的账本/留痕都没同步到
+# （如 state_path 配错、当日首次 flush 前）时，在此按 config/{dir} 目录名精确填写，
+# 如 ["new_obv_probe"]。
+replay_extra: []
+
 product:
   strategy_name1:
     host: 127.0.0.1

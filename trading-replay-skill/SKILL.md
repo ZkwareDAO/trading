@@ -195,6 +195,13 @@ python3 replay.py --date 20260807 --config config.yaml
    **交易窗口只含回放日**（Rust `--start day --end day+1`），`warmup_days` 通过 `--warmup-start` 只加载预热数据、不产生交易。
 6. 回测结果输出到 `replay_outputs/{day}/{策略文件夹}/`。
 
+**Rust 策略范围**（仅回测「当日确实在跑」的策略族，避免误跑 CTP/模板/教学配置）：
+
+- 族名来源三合一：`history_positions/{runtime}/` 目录名、`state/{day}/*.csv` 的 `strategy_name`、以及 `state/{day}/strategy_portfolio.csv` 的 `strategy_id`（`phase ∈ {running, liquidating}`、`deleted=0`）。
+- 组合账本是**策略实例注册表**：进程在跑就有一行，与是否下单无关，因此「当天空仓、零信号的新上线策略」也能被正确纳入，不需要手工配置。
+- 匹配为单向前缀：配置目录名须以运行族名开头（`new_obv_probe` 在跑不会把 `new_obv` 拉进来）。
+- `replay_extra`（可选，config.yaml 顶层字符串列表）仅是极端兜底：当某策略确实在跑，但组合账本与运行留痕都没同步到（如 `state_path` 配错/当日首次 flush 前）时，手工填其 `config/{dir}` 目录名强制纳入。填名字需精确匹配（忽略大小写、自动 strip），不参与前缀匹配。
+
 ---
 
 ## Phase 6: 结果输出与验证

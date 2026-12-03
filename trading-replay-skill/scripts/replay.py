@@ -23,6 +23,7 @@
 
 import argparse
 import csv
+import json
 import os
 import re
 import shutil
@@ -168,13 +169,58 @@ def collect_strategy_symbols(proj_dir):
     return strat_names, sym_list
 
 
-def collect_live_families(replay_data_day):
-    """从实盘快照数据里提取策略族名（如 saj_supertrend_1m_3_BTCUSDT_LIVE → saj_supertrend）。
+def family_of_strategy_id(strategy_id):
+    """组合账本 strategy_id → 策略族名（new_dolphin:main → new_dolphin）。"""
+    return (str(strategy_id or "").split(":", 1)[0]).strip().lower()
 
-    优先用 history_positions 的 runtime 目录名，其次扫 state/{day}/signal.csv 的
-    strategy_name 字段。返回小写集合；无数据时返回空集合（调用方回落为不过滤）。
+
+def collect_live_portfolio_families(replay_data_day):
+    """从 state/{day}/strategy_portfolio.csv 提取“当日确实在运行”的策略族。
+
+    组合账本是策略实例注册表：一进程一策略，只要在跑就必有一行（与是否下单无关），
+    能覆盖“零仓位零信号”的新上线策略，而这正是实盘留痕表（history_positions /
+    signal.csv）天然缺失的那类。liquidating 视为仍在收口，也纳入。
+    返回小写集合；文件缺失或坏行时返回空集合。
     """
     families = set()
+    if not replay_data_day.is_dir():
+        return families
+    for proj in sorted(p for p in replay_data_day.iterdir() if p.is_dir()):
+        path = proj / "data" / "state" / replay_data_day.name / "strategy_portfolio.csv"
+        if not path.is_file():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        except (OSError, csv.Error):
+            continue
+        for row in rows:
+            if str(row.get("deleted", "0")) != "0":
+                continue
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("phase") or "").lower() not in ("running", "liquidating"):
+                continue
+            fam = family_of_strategy_id(payload.get("strategy_id"))
+            if fam:
+                families.add(fam)
+    return families
+
+
+def collect_live_families(replay_data_day):
+    """从实盘快照数据里提取当日策略族名（sa_1m_3_BTCUSDT_LIVE → sa）。
+
+    三个来源合并（小写集合）：
+    - history_positions 的 runtime 目录名（有平仓记录才会生成）；
+    - state/{day}/*.csv 的 strategy_name 字段（有信号/仓位才落盘）；
+    - state/{day}/strategy_portfolio.csv 的 strategy_id（进程在跑即登记）。
+    无数据时返回空集合（调用方回落为不过滤）。
+    """
+    families = collect_live_portfolio_families(replay_data_day)
     if not replay_data_day.is_dir():
         return families
     for proj in sorted(p for p in replay_data_day.iterdir() if p.is_dir()):
@@ -613,18 +659,19 @@ def main():
         if lang == "rust":
             # Rust 分支
             strat_names, symbols = collect_symbols_rust(proj_dir, klines_dir=data_dir)
-            # 仅回测当日实盘运行数据里出现的策略族（避免误跑 CTP/模板等无关配置）
+            # 仅回测当日确实在跑的策略族（避免误跑 CTP/模板/教学等无关配置）。
+            # 来源含组合账本，零仓位零信号的在跑策略也会被纳入，无需手工白名单。
             live_fams = collect_live_families(resolve_path(None, "replay_data") / day)
-            # 兜底：config.yaml 的 replay_extra 可强制纳入实盘快照里暂未留痕的策略
-            # （刚上线、当天无仓位也无信号 → 运行目录尚未生成）
-            extra = {str(x).lower() for x in (config.get("replay_extra") or [])}
+            # 兜底：replay_extra 精确名单，仅用于「在跑但账本/留痕都没同步到」的极端缺口。
+            extra = {str(x).strip().lower() for x in (config.get("replay_extra") or [])}
             if live_fams or extra:
                 def _matches(dir_name: str) -> bool:
-                    d = dir_name.lower()
+                    d = dir_name.strip().lower()
                     if d in extra:
                         return True
-                    return any(f.startswith(d) for f in live_fams) or \
-                        any(d.startswith(f) for f in live_fams)
+                    # 单向前缀：配置目录须以运行族名开头（dir ⊇ family）。
+                    # 反向不成立——只有 new_obv_probe 在跑时不会把 new_obv 拉进来。
+                    return any(d.startswith(f) for f in live_fams)
                 strat_names = [s for s in strat_names if _matches(s)]
                 if not strat_names:
                     print(f"  ⚠ {name}: 快照配置与实盘运行策略族不匹配 "
