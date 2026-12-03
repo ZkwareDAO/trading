@@ -112,18 +112,36 @@ def iter_strategies(config):
 
 
 def collect_symbols(snapshot_base, config=None):
-    """扫描所有快照，收集代币去重
+    """扫描所有快照，收集代币/品种去重
 
     支持两种模板：
     - Python: strategies/*/overrides/*.yaml 文件名即代币
-    - Rust: config/{strategy}/example.yaml 中的 symbols 列表
+    - Rust: config/{strategy}/strategy.yaml 的 universe，或旧版 symbols 列表
 
-    多个策略可能代币重复，统一去重后排序。
+    注意（重要）：
+    - 收集**全部** universe 品种，不按币种/交易所过滤。加密、商品期货
+      （CU/I/RB 等）都要保留，后续可能有非 Binance 的数据源/回测管线消费。
+    - 同时记录每个符号声明的 exchange（写入 symbols.yaml 的 exchanges 段），
+      由具体下载器决定自己能处理哪些，而不是在收集阶段丢弃。
+    - **不按“当日实盘策略族”过滤**：只要策略配置存在，即使当天没仓位/没信号，
+      也要把它的 universe 纳入，否则空仓策略会缺数据、无法回放。
+
+    返回 (sorted_symbols, {SYMBOL: EXCHANGE})。
     跳过 .tmp-* 临时目录。
     """
     symbols = set()
+    exchanges = {}
+
+    def add(sym, ex=None):
+        if not isinstance(sym, str) or not sym.strip():
+            return
+        s = sym.strip().upper()
+        symbols.add(s)
+        if isinstance(ex, str) and ex.strip() and s not in exchanges:
+            exchanges[s] = ex.strip().upper()
+
     if not snapshot_base.is_dir():
-        return []
+        return [], {}
     for folder_dir in snapshot_base.iterdir():
         if not folder_dir.is_dir() or folder_dir.name.startswith(".tmp-"):
             continue
@@ -139,32 +157,44 @@ def collect_symbols(snapshot_base, config=None):
                     continue
                 for f in overrides_dir.glob("*.yaml"):
                     if f.is_file() and not f.name.startswith("."):
-                        symbols.add(f.stem.upper())
+                        add(f.stem)
 
-        # Rust 模式：config/{strategy}/example.yaml 中的 symbols
+        # Rust 模式：config/{strategy}/strategy.yaml（universe）或旧版 symbols
         config_dir = folder_dir / "config"
         if config_dir.is_dir():
+            # 配置文件名而非代币：新版横截面用 strategy.yaml + universe，
+            # 旧版单文件可能有 example/contracts 等，均不可当 symbol。
+            reserved_stems = {"STRATEGY", "EXAMPLE", "CONTRACTS", "CONFIG", "GLOBAL"}
             for yaml_file in config_dir.rglob("*.yaml"):
                 if yaml_file.name.startswith("_"):
                     continue  # 跳过 _global
-                # {SYMBOL}.yaml 文件名模式：stem 即代币（如 AG.yaml/AU.yaml）
-                # 仅限策略子目录内的文件；config/strategies.yaml 等根级文件不算代币
-                if yaml_file.parent != config_dir:
-                    stem = yaml_file.stem.upper()
-                    if stem != "EXAMPLE" and not stem.startswith("."):
-                        symbols.add(stem)
                 try:
                     strat_cfg = yaml.safe_load(yaml_file.read_text(encoding="utf-8")) or {}
                 except Exception:
                     continue
+                if not isinstance(strat_cfg, dict):
+                    continue
+                # {SYMBOL}.yaml 文件名模式：stem 即代币（如 BTCUSDT.yaml / CU.yaml）
+                if yaml_file.parent != config_dir:
+                    stem = yaml_file.stem.upper()
+                    if (stem not in reserved_stems
+                            and not stem.startswith(".")
+                            and "strategy_type" not in strat_cfg):
+                        add(stem)
+                # 新版横截面：universe 列表（[{symbol: BTCUSDT, exchange: binance}, ...] 或字符串）
+                for item in strat_cfg.get("universe", []) or []:
+                    if isinstance(item, dict):
+                        add(item.get("symbol"), item.get("exchange"))
+                    else:
+                        add(item)
                 for sym in strat_cfg.get("symbols", []):
-                    if isinstance(sym, dict) and "symbol" in sym:
-                        symbols.add(sym["symbol"].upper())
-                    elif isinstance(sym, str):
-                        symbols.add(sym.upper())
+                    if isinstance(sym, dict):
+                        add(sym.get("symbol"), sym.get("exchange"))
+                    else:
+                        add(sym)
                 # 单文件模式
                 if "symbol" in strat_cfg:
-                    symbols.add(str(strat_cfg["symbol"]).upper())
+                    add(strat_cfg["symbol"], strat_cfg.get("exchange"))
 
     # 单文件模式兜底：仍无代币时，扫源项目 data/klines/1m/{SYMBOL}_1m.csv
     # （模板单文件配置无 symbols 字段，代币隐含在本地 K线文件名中；
@@ -177,26 +207,33 @@ def collect_symbols(snapshot_base, config=None):
             if not klines_dir.is_dir():
                 continue
             for f in klines_dir.glob("*_1m.csv"):
-                symbols.add(f.name.replace("_1m.csv", "").upper())
+                add(f.name.replace("_1m.csv", ""))
 
-    return sorted(symbols)
+    return sorted(symbols), exchanges
 
 
-def write_symbols_yaml(symbols, path):
-    """写 symbols.yaml（供 download_data.py 读取）
+def write_symbols_yaml(symbols, path, exchanges=None):
+    """写 symbols.yaml（供 download_data.py 等下游读取）
 
     格式:
         symbols:
           - BTCUSDT
-          - ETHUSDT
+          - CU
+        exchanges:      # 可选，声明该符号所属交易所
+          CU: SHFE
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write("# 自动生成 — 由 sync-exee.py 从快照收集去重，勿手改\n")
-        f.write("# 供 download_data.py 读取\n")
+        f.write("# 供 download_data.py 读取；exchanges 段供下载器选择数据源\n")
         f.write("symbols:\n")
         for sym in symbols:
             f.write(f"  - {sym}\n")
+        if exchanges:
+            f.write("exchanges:\n")
+            for sym in symbols:
+                if sym in exchanges:
+                    f.write(f"  {sym}: {exchanges[sym]}\n")
 
 
 def run(cmd):
@@ -288,9 +325,9 @@ def sync_data_files(host, remote_path, local_dir, day, name, lang="python", stat
         # 本地落盘统一为 data/state/**（Rust）或 data/**（Python），
         # 与远端 state_path 指定无关，下游布局保持稳定。
         if lang == "rust":
-            local_target = local_dir / "data" / "state" / local_sub
-            if local_sub != "history_positions":
-                local_target = local_target.parent
+            # 统一取父目录：单文件落到 state/{day}/，目录（history_positions）
+            # 落到 state/ 下，由 rsync 自行创建同名子目录，避免多嵌一层。
+            local_target = (local_dir / "data" / "state" / local_sub).parent
         else:
             local_target = local_dir / Path(local_sub).parent
         local_target.mkdir(parents=True, exist_ok=True)
@@ -397,9 +434,9 @@ def main():
         success += 1
 
     # 步骤 5: 扫描快照收集代币去重 → 生成 symbols.yaml
-    symbols = collect_symbols(snapshot_base, config=config)
+    symbols, exchanges = collect_symbols(snapshot_base, config=config)
     symbols_path = snapshot_base / "symbols.yaml"
-    write_symbols_yaml(symbols, symbols_path)
+    write_symbols_yaml(symbols, symbols_path, exchanges=exchanges)
     print(f"\n✅ 生成 {symbols_path}（{len(symbols)} 个代币，已去重）")
 
     print(f"\n=== 完成: {success} 成功, {fail} 失败 ===")

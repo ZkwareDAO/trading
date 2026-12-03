@@ -615,9 +615,14 @@ def main():
             strat_names, symbols = collect_symbols_rust(proj_dir, klines_dir=data_dir)
             # 仅回测当日实盘运行数据里出现的策略族（避免误跑 CTP/模板等无关配置）
             live_fams = collect_live_families(resolve_path(None, "replay_data") / day)
-            if live_fams:
+            # 兜底：config.yaml 的 replay_extra 可强制纳入实盘快照里暂未留痕的策略
+            # （刚上线、当天无仓位也无信号 → 运行目录尚未生成）
+            extra = {str(x).lower() for x in (config.get("replay_extra") or [])}
+            if live_fams or extra:
                 def _matches(dir_name: str) -> bool:
                     d = dir_name.lower()
+                    if d in extra:
+                        return True
                     return any(f.startswith(d) for f in live_fams) or \
                         any(d.startswith(f) for f in live_fams)
                 strat_names = [s for s in strat_names if _matches(s)]
@@ -698,6 +703,8 @@ def main():
                    "--replay-outputs", str(resolve_path(args.output_dir, "replay_outputs")),
                    "--snapshot", str(resolve_path(args.snapshot_dir, "snapshot")),
                    "--klines", str(data_dir)]
+            if config.get("frontend_include_unfilled"):
+                cmd.append("--include-unfilled")
             print("\n=== Phase 7: 生成 frontend-data ===")
             print(f"  $ {' '.join(cmd)}")
             rc = subprocess.run(cmd).returncode

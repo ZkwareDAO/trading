@@ -425,7 +425,9 @@ def load_symbols_from_file(path):
     格式:
         symbols:
           - BTCUSDT
-          - ETHUSDT
+          - CU
+        exchanges:      # 可选
+          CU: SHFE
     缺失文件或无内容返回 []。
     """
     p = Path(path)
@@ -449,6 +451,39 @@ def load_symbols_from_file(path):
     return [s.upper() for s in symbols if s]
 
 
+def load_exchanges_from_file(path):
+    """读取 symbols.yaml 的 exchanges 段：{SYMBOL: EXCHANGE}。
+
+    不存在该段时返回 {}（向后兼容旧格式）。
+    """
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    out = {}
+    in_sec = False
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.startswith("exchanges:"):
+            in_sec = True
+            continue
+        if in_sec:
+            if not line.startswith((" ", "\t")):
+                in_sec = False
+                continue
+            if ":" in line:
+                k, v = line.strip().split(":", 1)
+                out[k.strip().upper()] = v.strip().strip('"').strip("'").upper()
+    return out
+
+
+# 非 Binance 数据源的商品/期货交易所：本下载器直接跳过，不计失败
+NON_BINANCE_EXCHANGES = {
+    "SHFE", "DCE", "CZCE", "INE", "CFFEX", "GFEX",
+    "LME", "COMEX", "NYMEX", "CBOT", "SGX", "HKEX", "TOCOM",
+}
+
+
 def main():
     ap = argparse.ArgumentParser(description="下载并合并 Binance 1m K线数据(UTC)")
     ap.add_argument("--symbols", default=None,
@@ -462,11 +497,19 @@ def main():
     args = ap.parse_args()
 
     # 代币来源：--symbols-file 优先，回退 --symbols
+    exchanges = {}
     if args.symbols_file:
         symbols = load_symbols_from_file(args.symbols_file)
+        exchanges = load_exchanges_from_file(args.symbols_file)
         if not symbols:
             sys.exit(f"❌ {args.symbols_file} 中未读到代币")
         print(f"代币来源: {args.symbols_file}")
+        # 本下载器只负责 Binance：非 Binance 交易所品种保留在清单里，但跳过下载。
+        skipped = [s for s in symbols if exchanges.get(s) in NON_BINANCE_EXCHANGES]
+        if skipped:
+            print(f"跳过非 Binance 品种 {len(skipped)} 个: "
+                  + ", ".join(f"{s}({exchanges[s]})" for s in skipped))
+            symbols = [s for s in symbols if exchanges.get(s) not in NON_BINANCE_EXCHANGES]
     elif args.symbols:
         symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         print("代币来源: --symbols")
@@ -474,7 +517,8 @@ def main():
         sys.exit("❌ 需指定 --symbols-file 或 --symbols")
 
     if not symbols:
-        sys.exit("❌ 未指定 symbols")
+        print("✅ 清单中没有需要本下载器处理的 Binance 品种，跳过")
+        sys.exit(0)
     data_dir = Path(args.data_dir)
     start = parse_date(args.start)
     now = datetime.now(timezone.utc)
