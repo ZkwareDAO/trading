@@ -347,6 +347,24 @@ def timeframe_bars_per_kline(timeframe: str) -> int:
     return max(1, int(round(n * factor)))
 
 
+def resolve_kline_file(klines_root: str, symbol: str) -> Optional[Path]:
+    """定位某 symbol 的 1m K 线 CSV。
+
+    支持两种布局：
+      1. 扁平：1m/{symbol}_1m.csv
+      2. Rust 引擎按交易所分层：1m/{exchange}/crypto_perpetual/{symbol}_1m.csv
+    """
+    root = Path(klines_root)
+    flat = root / "1m" / f"{symbol}_1m.csv"
+    if flat.is_file():
+        return flat
+    for exchange in ("binance", "bybit", "okx"):
+        nested = root / "1m" / exchange / "crypto_perpetual" / f"{symbol}_1m.csv"
+        if nested.is_file():
+            return nested
+    return None
+
+
 def yaml_scalar(text: str, key: str) -> Optional[str]:
     m = re.search(rf"^\s*{re.escape(key)}\s*:\s*([^\s#]+)", text, re.M)
     if not m:
@@ -718,19 +736,66 @@ def assign_batches(runs: List[Run], gap_seconds: int) -> None:
             run.batch_id = f"{run.run_date}-{batch_first_stamp[-6:-2]}"
 
 
+def engine_state_metadata(symbol_dir: Path) -> Tuple[List[str], List[str]]:
+    """从 engine/state/{day}/{position,history_position}.csv 的 payload 提取
+    (runtime 名列表, 标的名列表)。
+
+    横截面回测里没有任何平仓时不会生成 history_positions/ 目录，但
+    position.csv 的 payload 仍带 `strategy_name`（runtime 名）与 `symbol`
+    （`binance/crypto_perpetual/BTCUSDT`），据此可还原运行族名与标的。
+    """
+    runtimes: List[str] = []
+    symbols: List[str] = []
+    state_root = symbol_dir / "engine" / "state"
+    if not state_root.is_dir():
+        return runtimes, symbols
+    for csv_file in sorted(state_root.glob("*/position.csv")) + \
+            sorted(state_root.glob("*/history_position.csv")):
+        for row in read_csv_rows(csv_file):
+            payload = parse_payload(row)
+            if not payload:
+                continue
+            runtime = str(payload.get("strategy_name") or "").strip()
+            if runtime and runtime.upper().endswith("BACKTEST") and runtime not in runtimes:
+                runtimes.append(runtime)
+            raw_sym = payload.get("symbol")
+            if not raw_sym and isinstance(payload.get("state"), dict):
+                raw_sym = payload["state"].get("symbol")
+            sym = bare_symbol(raw_sym)
+            if sym and sym not in symbols:
+                symbols.append(sym)
+    # 零成交/零平仓的 run 不落任何 position CSV，标的改从 run 的 config.yaml
+    # universe 段兜底（`- { symbol: BTCUSDT, exchange: binance }`）。
+    if not symbols:
+        cfg_file = symbol_dir / "config.yaml"
+        if cfg_file.is_file():
+            try:
+                text = cfg_file.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            for m in re.finditer(r"^\s*-\s*\{?\s*symbol:\s*([A-Za-z0-9]+)", text, re.M):
+                sym = m.group(1).upper()
+                if sym not in symbols:
+                    symbols.append(sym)
+    return runtimes, symbols
+
+
 def run_symbols_engine(symbol_dir: Path) -> List[str]:
-    """横截面回测（单目录多标的）→ 从 engine/state/history_positions/{...}_{SYMBOL}_BACKTEST/ 提取标的。"""
+    """横截面回测（单目录多标的）→ 从 engine/state/history_positions/{...}_{SYMBOL}_BACKTEST/
+    提取标的；无平仓仓位的 run 回退到 position.csv payload。"""
     hist_root = symbol_dir / "engine" / "state" / "history_positions"
-    if not hist_root.is_dir():
-        return []
     out: List[str] = []
-    for p in sorted(hist_root.iterdir()):
-        if not p.is_dir():
-            continue
-        _family, sym, _mode = parse_runtime(p.name, "")
-        if sym and sym.upper() not in out:
-            out.append(sym.upper())
-    return out
+    if hist_root.is_dir():
+        for p in sorted(hist_root.iterdir()):
+            if not p.is_dir():
+                continue
+            _family, sym, _mode = parse_runtime(p.name, "")
+            if sym and sym.upper() not in out:
+                out.append(sym.upper())
+    if out:
+        return out
+    _runtimes, symbols = engine_state_metadata(symbol_dir)
+    return symbols
 
 
 def discover_runs(day: str, replay_outputs: Path) -> List[Run]:
@@ -775,6 +840,10 @@ def discover_runs(day: str, replay_outputs: Path) -> List[Run]:
             hist_root = engine_dir / "state" / "history_positions"
             if hist_root.is_dir():
                 candidates += [p.name for p in sorted(hist_root.iterdir()) if p.is_dir()]
+            # 无平仓仓位的 run 没有 history_positions/，runtime 名改从
+            # position.csv payload 的 strategy_name 取（同一 runtime 名）。
+            state_runtimes, _state_symbols = engine_state_metadata(symbol_dir)
+            candidates += state_runtimes
         for runtime_name in candidates:
             family, _sym, mode = parse_runtime(runtime_name, symbol)
             if family and mode:
@@ -1230,8 +1299,8 @@ class DayBuilder:
         if cache_key in self._mark_cache:
             return self._mark_cache[cache_key]
         close: Optional[float] = None
-        kfile = Path(self.args.klines) / "1m" / f"{symbol}_1m.csv"
-        if kfile.is_file():
+        kfile = resolve_kline_file(self.args.klines, symbol)
+        if kfile is not None:
             stop_prefix = day_end.strftime("%Y-%m-%d")
             try:
                 with open(kfile, "r", encoding="utf-8", errors="ignore") as f:
@@ -1315,6 +1384,17 @@ class DayBuilder:
         bundles = collect_live(self.day, Path(args.replay_data), args.active_only,
                                args.include_unfilled)
         runs = discover_runs(self.day, Path(args.replay_outputs))
+        # 家族对齐：零成交/零平仓的 run 拿不到 runtime 目录或状态行，strategy
+        # 只是配置目录名（ema_rsi_pullback）；若实盘侧恰有一个以它开头的运行族
+        # （ema_rsi_pullback_1m_3），归并到该族，使实盘与回测行合并。
+        live_families = sorted({s for (s, _sym) in bundles.keys()})
+        if live_families:
+            for run in runs:
+                if run.strategy in live_families:
+                    continue
+                matches = [f for f in live_families if f.startswith(run.strategy + "_")]
+                if len(matches) == 1:
+                    run.strategy = matches[0]
         if args.run == "latest":
             best: Dict[Tuple[str, str], Run] = {}
             for run in runs:
@@ -1618,6 +1698,12 @@ class DayBuilder:
                     mark = self.mark_price(pos.symbol, day_end)
                     if mark is not None:
                         row["pnl_pct"] = num(pnl_pct_of(pos.entry_price, mark, pos.side))
+                        # OPEN 行：前端把 realized_pnl 当作「持仓中浮盈金额」
+                        # （legacy pnl_value 口径，见 trading-review-frontend
+                        # livePerformance.toOrderPosition / positionSplit），
+                        # 日终浮盈必须写在这里，否则策略页浮盈恒为 0。
+                        row["realized_pnl"] = num(
+                            pnl_amount_of(pos.entry_price, mark, pos.qty, pos.side))
                 pos_rows.append(row)
 
             for i, sig in enumerate(bundle.signals, 1):

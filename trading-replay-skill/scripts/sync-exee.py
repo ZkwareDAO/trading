@@ -281,6 +281,7 @@ def sync_data_files(host, remote_path, local_dir, day, name, lang="python", stat
      - data/state/{day}/history_position.csv （平仓历史）
      - data/state/{day}/stop.csv             （止损状态）
      - data/state/{day}/cooldown.csv         （冷却状态）
+     - data/state/{day}/strategy_portfolio.csv（组合账本，进程在跑即登记，用于识别在跑策略）
      - data/state/history_positions/         （整个目录，对外固定列报表）
 
     单个 csv 缺失不算错（部分策略当天无信号/历史持仓）；
@@ -312,6 +313,7 @@ def sync_data_files(host, remote_path, local_dir, day, name, lang="python", stat
             (f"{day}/history_position.csv", f"{day}/history_position.csv"),
             (f"{day}/stop.csv", f"{day}/stop.csv"),
             (f"{day}/cooldown.csv", f"{day}/cooldown.csv"),
+            (f"{day}/strategy_portfolio.csv", f"{day}/strategy_portfolio.csv"),
             ("history_positions", "history_positions"),
         ]
     else:

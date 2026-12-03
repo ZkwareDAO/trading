@@ -124,7 +124,8 @@ python3 sync-exee.py --date 20260807 --config config.yaml
 3. 同步仓位信息（拉整目录，目录名为 runtime 名而非 config key）：
    - Python：`data/signals/`、`data/positions/`、`data/history_positions/`
    - Rust：`data/state/{day}/signal.csv`、`position.csv`、`history_position.csv`、
-     `stop.csv`、`cooldown.csv`、`data/state/history_positions/`
+     `stop.csv`、`cooldown.csv`、`strategy_portfolio.csv`（组合账本，识别在跑策略）、
+     `data/state/history_positions/`
 4. 扫描所有快照 `strategies/*/overrides/*.yaml` 文件名，收集代币去重 → 生成 `snapshot/{day}/symbols.yaml`
 
 **排除项**：`logs`、`.venv`、`backtest_output`（.gitignore 产物）不拉取。
