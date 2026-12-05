@@ -61,6 +61,100 @@ MODEL_KEYS = ["product", "paper", "smoking"]
 # 回测数据目录（= download_data.py 的 K线写入路径，与 settings.csv_dir 一致）
 BACKTEST_DATA_DIR = "./data/klines"
 
+# 视为“本机”的 host 写法（这些策略源目录纳入写保护）
+LOCAL_HOSTS = {"", "127.0.0.1", "localhost", "::1"}
+
+
+def is_local_host(host):
+    return (host or "").strip() in LOCAL_HOSTS
+
+
+def resolve_workspace(config):
+    """统一工作区解析：config.workspace → REPLAY_WORKSPACE → 当前目录。"""
+    raw = str(config.get("workspace") or "").strip()
+    if not raw:
+        raw = os.environ.get("REPLAY_WORKSPACE", "").strip()
+    return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
+
+
+def local_source_roots(config):
+    """本机策略源根目录；远端 host 不参与本地写保护。"""
+    roots = []
+    for model in MODEL_KEYS:
+        strategies = config.get(model) or {}
+        if not isinstance(strategies, dict):
+            continue
+        for _name, cfg in strategies.items():
+            if not isinstance(cfg, dict) or not cfg.get("path"):
+                continue
+            if not is_local_host(cfg.get("host", "")):
+                continue
+            roots.append(Path(str(cfg["path"])).expanduser().resolve())
+    return roots
+
+
+def ensure_not_under_sources(path, label, roots):
+    """写目标不得落在任何本机策略源目录内（防止回写实盘仓库）。"""
+    real = Path(path).expanduser().resolve()
+    for root in roots:
+        if real == root or root in real.parents:
+            sys.exit(f"❌ {label} 位于策略源目录内，拒绝写入: {real} (source={root})")
+    return real
+
+
+def derive_entry_data_dir(remote_path, state_path, entry_data_dir=None):
+    """推导某进程自己的 K 线根目录（约定：<path>/data/klines_<account>）。
+
+    优先级：entry 级 data_dir > 按 state_path 段推导 > None（调用方回退全局）。
+    例：state_path=data/live_<account>/state → <path>/data/klines_<account>。
+    """
+    if entry_data_dir:
+        return Path(str(entry_data_dir)).expanduser()
+    if not remote_path:
+        return None
+    data_root = Path(str(remote_path)).expanduser() / "data"
+    prefixes = re.compile(r"^(live|prod|paper|smoking|smoke)[_-]", re.I)
+    for part in Path(str(state_path or "")).parts:
+        for token in (part, prefixes.sub("", part)):
+            if not token:
+                continue
+            candidate = data_root / f"klines_{token}"
+            try:
+                if candidate.is_dir():
+                    return candidate.resolve()
+            except OSError:
+                continue
+    return None
+
+
+def ensure_data_dir_safe(path, label, workspace, roots, allow_external=False):
+    """K 线目录校验。
+
+    - 位于本机策略源目录：仅允许**纯嵌套**（无扁平 legacy 文件），因为引擎读到
+      扁平文件会 rename 写回源目录；有扁平文件直接拒绝。
+    - 其余目录：默认必须在 workspace 内（allow_external 可放宽）。
+    """
+    real = Path(path).expanduser().resolve()
+    forbidden = [r for r in roots if real == r or r in real.parents]
+    if forbidden:
+        flat = list((real / "1m").glob("*_1m.csv")) if (real / "1m").is_dir() else []
+        if flat:
+            sys.exit(f"❌ {label} 位于策略源目录且含扁平 K 线，回测会 rename 写入实盘: "
+                     f"{real}（共 {len(flat)} 个，如 {flat[0].name}）")
+        return real
+    return ensure_in_workspace(real, label, workspace, allow_external=allow_external)
+
+
+def ensure_in_workspace(path, label, workspace, allow_external=False):
+    """K 线等可写目录必须位于 workspace 内（软链会因 realpath 被识别）。"""
+    real = Path(path).expanduser().resolve()
+    ws = Path(workspace).resolve()
+    if not allow_external and real != ws and ws not in real.parents:
+        sys.exit(f"❌ {label} 必须位于 workspace 内: {real} (workspace={ws})；"
+                 "如确需外部目录请加 --allow-external-data-dir，"
+                 "或在 config.yaml 设 allow_external_data_dir: true")
+    return real
+
 
 def parse_day(value):
     """解析日期，默认昨天，校验 YYYYMMDD 格式"""
@@ -96,20 +190,34 @@ def detect_lang(project_path):
 
 
 def iter_strategies(config):
-    """遍历所有 model 下的策略，yield (策略名, 策略文件夹, lang)
+    """遍历所有 model 下的策略，yield (策略名, 策略文件夹, lang, state_path, host)
 
     lang 自动检测：config 中显式指定 lang 优先，否则通过 detect_lang() 自动判断。
     folder：代码快照目录名，缺省 path 的 basename；与 sync-exee.py 同口径。
+            多个策略共用同一仓库（一进程一策略）且未显式配 folder 时，
+            自动拼 `{basename}_{config key}` 避免快照目录互相覆盖。
     """
+    entries = []
     for model in MODEL_KEYS:
         strategies = config.get(model) or {}
         if not isinstance(strategies, dict):
             continue
         for name, cfg in strategies.items():
             if isinstance(cfg, dict) and cfg.get("path"):
-                lang = cfg.get("lang") or detect_lang(cfg["path"])
-                folder = (cfg.get("folder") or Path(cfg["path"]).name or name)
-                yield name, folder, lang
+                entries.append((name, cfg))
+
+    base_counts = {}
+    for name, cfg in entries:
+        base = Path(str(cfg["path"])).name or name
+        base_counts[base] = base_counts.get(base, 0) + 1
+
+    for name, cfg in entries:
+        base = Path(str(cfg["path"])).name or name
+        default_folder = f"{base}_{name}" if base_counts[base] > 1 else base
+        folder = cfg.get("folder") or default_folder
+        lang = cfg.get("lang") or detect_lang(cfg["path"])
+        yield (name, folder, lang, cfg.get("state_path"), cfg.get("host", ""),
+               cfg.get("data_dir"), cfg["path"])
 
 
 def ensure_venv(proj_dir):
@@ -248,84 +356,131 @@ def collect_live_families(replay_data_day):
     return families
 
 
-def collect_symbols_rust(proj_dir, klines_dir=None):
-    """扫描 Rust 快照配置，返回 (strategies, symbols)
+def preferred_group_from_state(proj_dir, state_path):
+    """state_path 中与 config/<group>/ 目录同名的段 → 优先回测该组配置。
 
-    兼容两种配置形态：
-    - 新版横截面：config/{strategy}/strategy.yaml（strategy_type + universe），
-      strategies 返回**目录名**（回测以 --config config/{dir}/strategy.yaml 调用）；
-    - 旧版：config/{strategy}/example.yaml 或 {SYMBOL}.yaml（symbols 列表）。
+    不依赖固定命名：只要 state_path 里出现与配置组同名的段，
+    就认为该组是当前进程的实盘配置，避免同仓扁平基线抢跑。
+    """
+    config_dir = Path(proj_dir) / "config"
+    if not config_dir.is_dir():
+        return None
+    groups = {p.name for p in config_dir.iterdir() if p.is_dir()}
+    for part in Path(str(state_path or "")).parts:
+        if part in groups:
+            return part
+    return None
+
+
+def collect_symbols_rust(proj_dir, klines_dir=None, preferred_group=None):
+    """扫描 Rust 快照配置，返回 (strategies, symbols, families)
+
+    兼容三种配置形态：
+    - 两层配置集：config/<group>/<strategy>/strategy.yaml（新版实盘，一进程一策略）
+    - 一层策略：config/<strategy>/strategy.yaml（strategy_type + universe）
+    - 旧版：config/<strategy>/example.yaml 或 {SYMBOL}.yaml
+
+    strategies 为 config 下相对标识：两层为 `group/strategy`，一层为 `strategy`；
+    回测以 --config config/<id>/strategy.yaml 调用。
+    families: {strategy_id: 族名}（strategy_id 段或 strategy_type），供运行族过滤。
+    preferred_group: 快照内同时存在同名扁平配置时（如 config/<strategy>/），
+    优先只返回 state_path 对应 group 下的候选，避免用错基线。
     """
     config_dir = proj_dir / "config"
     if not config_dir.is_dir():
-        return [], []
+        return [], [], {}
 
-    # 每个策略目录 → (回测标识, 该目录代币, 是否横截面/是否可用)
-    candidates = []
-    for sub in sorted(config_dir.iterdir()):
-        if not sub.is_dir() or sub.name.startswith("_"):
-            continue
-        strat_name = None
-        syms = []
-        usable = False
-        is_crosssec = False
-        for yaml_file in sorted(sub.glob("*.yaml")):
+    def load_cfg(yaml_file):
+        try:
+            cfg = yaml.safe_load(yaml_file.read_text(encoding="utf-8")) or {}
+        except Exception:
+            return None
+        return cfg if isinstance(cfg, dict) else None
+
+    def family_of(cfg, fallback):
+        sid = str((cfg or {}).get("strategy_id") or "").strip()
+        if sid:
+            return sid.split(":", 1)[0].strip().lower()
+        st = str((cfg or {}).get("strategy_type") or "").strip()
+        return (st or fallback).lower()
+
+    def scan_strategy_dir(sdir, strat_id, group):
+        """扫描一个策略目录，返回 (strat_id, group, family, syms, is_crosssec) 或 None。"""
+        syms, usable, is_crosssec, family = [], False, False, None
+        for yaml_file in sorted(sdir.glob("*.yaml")):
             if yaml_file.name.startswith("_"):
                 continue
-            stem = yaml_file.stem.upper()
-            try:
-                config = yaml.safe_load(yaml_file.read_text(encoding="utf-8")) or {}
-            except Exception:
-                continue
-            if not isinstance(config, dict):
+            cfg = load_cfg(yaml_file)
+            if cfg is None:
                 continue
             # 新版横截面配置：strategy_type + universe（--config 取该文件）
-            if config.get("strategy_type"):
+            if cfg.get("strategy_type"):
                 is_crosssec = True
                 usable = True
-                strat_name = strat_name or str(config.get("strategy_type"))
-                for item in config.get("universe", []) or []:
+                family = family_of(cfg, sdir.name)
+                for item in cfg.get("universe", []) or []:
                     s = item.get("symbol") if isinstance(item, dict) else item
-                    if isinstance(s, str) and s.upper() not in syms:
-                        syms.append(s.upper())
+                    if isinstance(s, str) and s.strip().upper() not in syms:
+                        syms.append(s.strip().upper())
                 continue
             # 旧版：{SYMBOL}.yaml 文件名即代币
+            stem = yaml_file.stem.upper()
             if stem != "EXAMPLE" and not stem.startswith("."):
                 usable = True
                 if stem not in syms:
                     syms.append(stem)
-            if "strategy" in config:
-                strat_name = config["strategy"]
-            for sym in config.get("symbols", []):
-                if isinstance(sym, dict) and "symbol" in sym:
-                    s = sym["symbol"].upper()
-                elif isinstance(sym, str):
-                    s = sym.upper()
-                else:
-                    continue
-                if s not in syms:
-                    syms.append(s)
-        # 横截面：回测标识用目录名（配置路径就是 config/{dir}/strategy.yaml）
-        if is_crosssec:
-            candidates.append((sub.name, syms, True, strat_name))
-            continue
-        if strat_name is None and sub.joinpath("example.yaml").is_file():
-            strat_name = sub.name
-        if strat_name and usable:
-            candidates.append((strat_name, syms, False, strat_name))
+            for sym in cfg.get("symbols", []) or []:
+                s = sym.get("symbol") if isinstance(sym, dict) else sym
+                if isinstance(s, str) and s.strip().upper() not in syms:
+                    syms.append(s.strip().upper())
+        if not usable:
+            return None
+        return (strat_id, group, family or family_of({}, sdir.name), syms, is_crosssec)
 
-    # 优先只回测有可用配置的策略目录；example-only 目录视为模板跳过。
-    example_templates = [c for c in candidates if c[0].startswith("example_")]
-    selected = [c for c in candidates if c[2] and not c[0].startswith("example_")]
+    candidates = []
+    for sub in sorted(config_dir.iterdir()):
+        if not sub.is_dir() or sub.name.startswith(("_", ".")):
+            continue
+        direct_yamls = [y for y in sorted(sub.glob("*.yaml"))
+                        if not y.name.startswith("_")]
+        # 本身含 strategy_type → 一层策略目录；否则目录里直接是 {SYMBOL}.yaml（旧版）
+        is_single = any((load_cfg(y) or {}).get("strategy_type") for y in direct_yamls)
+        if not is_single and direct_yamls:
+            is_single = any(y.stem.upper() not in {"EXAMPLE", "CONTRACTS"}
+                            for y in direct_yamls)
+        if is_single:
+            cand = scan_strategy_dir(sub, sub.name, None)
+            if cand:
+                candidates.append(cand)
+            continue
+        # 两层配置集：group/<strategy>/strategy.yaml
+        for sdir in sorted(sub.iterdir()):
+            if not sdir.is_dir() or sdir.name.startswith(("_", ".")):
+                continue
+            cand = scan_strategy_dir(sdir, f"{sub.name}/{sdir.name}", sub.name)
+            if cand:
+                candidates.append(cand)
+
+    # 优先可回测的横截面配置；example_* 目录视为模板跳过。
+    def is_example(c):
+        return c[0].split("/")[-1].lower().startswith("example_")
+
+    selected = [c for c in candidates if c[4] and not is_example(c)]
     if not selected:
-        selected = [c for c in candidates if c[0] not in {t[0] for t in example_templates}] or candidates
+        selected = [c for c in candidates if not is_example(c)] or candidates
+    if preferred_group:
+        preferred = [c for c in selected if c[1] == preferred_group]
+        if preferred:
+            selected = preferred
 
     strat_names = []
+    families = {}
     sym_set = set()
     sym_list = []
-    for strat_id, syms, _flag, _disp in selected:
+    for strat_id, _group, family, syms, _flag in selected:
         if strat_id not in strat_names:
             strat_names.append(strat_id)
+            families[strat_id] = family
         for s in syms:
             if s not in sym_set:
                 sym_set.add(s)
@@ -350,7 +505,7 @@ def collect_symbols_rust(proj_dir, klines_dir=None):
             if sym_list:
                 break
 
-    return strat_names, sym_list
+    return strat_names, sym_list, families
 
 
 def ensure_klines_link(proj_dir, klines_dir):
@@ -429,7 +584,8 @@ def read_warmup_days_rust(proj_dir, strat_name):
     start 需前推 warmup 天数（end 保持回放日不变）。
     兼容横截面 config/{dir}/strategy.yaml 与旧版 example.yaml/{SYMBOL}.yaml。
     """
-    for name in ("strategy.yaml", "example.yaml", f"{strat_name}.yaml"):
+    for name in ("strategy.yaml", "example.yaml",
+                 f"{Path(strat_name).name}.yaml", "_global.yaml"):
         p = Path(proj_dir) / "config" / strat_name / name
         if not p.is_file():
             continue
@@ -600,6 +756,8 @@ def main():
     ap.add_argument("--frontend-out", default=None,
                     help="frontend-data 根目录（覆盖 config.yaml 的 frontend_data_dir；"
                          "为空则跳过看板生成）")
+    ap.add_argument("--allow-external-data-dir", action="store_true",
+                    help="允许 K 线目录位于 workspace 之外（仍禁止落在策略源目录内）")
     args = ap.parse_args()
 
     day = parse_day(args.date)
@@ -607,23 +765,27 @@ def main():
     end = args.end or day
     config = load_config(args.config)
 
-    # 路径基准：config.yaml 的 workspace（可选）。
-    # 绝对路径直接使用；相对路径（含默认子目录）以 workspace 为基准，未配置则相对当前目录。
-    workspace_cfg = str(config.get("workspace") or "").strip()
-    workspace = Path(workspace_cfg).expanduser().resolve() if workspace_cfg else None
+    # 统一工作区：config.workspace → REPLAY_WORKSPACE → cwd。
+    # 绝对路径直接使用；相对路径（含默认子目录）以 workspace 为基准。
+    workspace = resolve_workspace(config)
+    source_roots = local_source_roots(config)
+    ensure_not_under_sources(workspace, "workspace", source_roots)
 
     def resolve_path(value, default_rel):
         if value:
             p = Path(value).expanduser()
-            if p.is_absolute() or workspace is None:
+            if p.is_absolute():
                 return p.resolve()
             return (workspace / p).resolve()
-        return (workspace / default_rel).resolve() if workspace else Path(default_rel).resolve()
+        return (workspace / default_rel).resolve()
 
-    if workspace:
-        print(f"  工作区(workspace): {workspace}")
+    print(f"  工作区(workspace): {workspace}")
 
     data_dir = resolve_path(args.data_dir or config.get("data_dir"), "data/klines")
+    allow_external = (args.allow_external_data_dir
+                      or bool(config.get("allow_external_data_dir")))
+    data_dir = ensure_data_dir_safe(data_dir, "K线目录(data_dir)", workspace,
+                                    source_roots, allow_external=allow_external)
     if not data_dir.is_dir():
         sys.exit(f"❌ K线目录不存在: {data_dir}"
                  "（用 --data-dir、config.yaml 的 data_dir 或 workspace 指定）")
@@ -634,13 +796,15 @@ def main():
         sys.exit(f"❌ 快照目录不存在: {snapshot_base}，请先运行 sync-exee.py")
 
     output_base = (resolve_path(args.output_dir, "replay_outputs") / day).resolve()
+    ensure_not_under_sources(output_base, "回测输出目录", source_roots)
     output_base.mkdir(parents=True, exist_ok=True)
 
     print(f"=== replay 开始，日期 {day}，回测区间 {start} ~ {end} ===")
 
     seen = set()
     success, fail = 0, 0
-    for name, folder, lang in iter_strategies(config):
+    for (name, folder, lang, state_path, _host,
+         entry_data_dir, remote_path) in iter_strategies(config):
         # 同名策略文件夹去重，避免重复回测
         if folder in seen:
             continue
@@ -658,20 +822,42 @@ def main():
 
         if lang == "rust":
             # Rust 分支
-            strat_names, symbols = collect_symbols_rust(proj_dir, klines_dir=data_dir)
+            # 优先使用该进程自己的 K 线目录（约定 <path>/data/klines_<account>，
+            # 已是引擎原生嵌套格式，只读且不触发 rename）；不存在则回退全局。
+            entry_dir = derive_entry_data_dir(remote_path, state_path, entry_data_dir)
+            rust_data_dir = data_dir
+            if entry_dir is not None:
+                if not entry_dir.is_absolute():
+                    entry_dir = (workspace / entry_dir).resolve()
+                else:
+                    entry_dir = entry_dir.resolve()
+                if entry_dir.is_dir():
+                    rust_data_dir = ensure_data_dir_safe(
+                        entry_dir, f"{name} K线目录", workspace, source_roots,
+                        allow_external=allow_external)
+                    print(f"  K线目录(entry): {rust_data_dir}")
+                else:
+                    print(f"  ⚠ {name}: 推导的 K线目录不可用，回退全局 data_dir")
+            # state_path 中出现与 config/<group>/ 同名的段 → 优先该 group 下的配置，
+            # 避免同仓扁平基线（config/<strategy>/）抢跑实盘配置。
+            preferred_group = preferred_group_from_state(proj_dir, state_path)
+            strat_names, symbols, families = collect_symbols_rust(
+                proj_dir, klines_dir=rust_data_dir, preferred_group=preferred_group)
             # 仅回测当日确实在跑的策略族（避免误跑 CTP/模板/教学等无关配置）。
             # 来源含组合账本，零仓位零信号的在跑策略也会被纳入，无需手工白名单。
             live_fams = collect_live_families(resolve_path(None, "replay_data") / day)
             # 兜底：replay_extra 精确名单，仅用于「在跑但账本/留痕都没同步到」的极端缺口。
             extra = {str(x).strip().lower() for x in (config.get("replay_extra") or [])}
             if live_fams or extra:
-                def _matches(dir_name: str) -> bool:
-                    d = dir_name.strip().lower()
-                    if d in extra:
+                def _matches(strat_id: str) -> bool:
+                    sid = strat_id.strip().lower()
+                    fam = families.get(strat_id) or sid.split("/")[-1]
+                    if sid in extra or fam in extra:
                         return True
-                    # 单向前缀：配置目录须以运行族名开头（dir ⊇ family）。
-                    # 反向不成立——只有 new_obv_probe 在跑时不会把 new_obv 拉进来。
-                    return any(d.startswith(f) for f in live_fams)
+                    # 用策略族名（strategy_type / strategy_id 段）匹配，
+                    # 不再用配置组目录名（组名与策略族名可能完全不同）。
+                    # 单向前缀保留：族名可扩展（<family>_probe 匹配 <family>）。
+                    return any(fam == f or fam.startswith(f) for f in live_fams)
                 strat_names = [s for s in strat_names if _matches(s)]
                 if not strat_names:
                     print(f"  ⚠ {name}: 快照配置与实盘运行策略族不匹配 "
@@ -688,7 +874,7 @@ def main():
             # 逐策略回测（横截面单次多标的 / 旧版逐代币，由 run_replay_rust 内部分派）
             for strat_name in strat_names:
                 if run_replay_rust(proj_dir, out_dir, start, end, strat_name, symbols,
-                                   data_dir=data_dir):
+                                   data_dir=rust_data_dir):
                     print(f"  ✅ {strat_name}: 回测完成 → replay_outputs/{day}/{folder}/")
                     success += 1
                 else:
@@ -744,6 +930,7 @@ def main():
             print(f"  ⚠ 未找到生成器: {generator}，跳过 frontend-data")
         else:
             frontend_abs = resolve_path(frontend_out, "frontend-data")
+            ensure_not_under_sources(frontend_abs, "frontend-data 输出目录", source_roots)
             cmd = [sys.executable, str(generator), "--date", day,
                    "--out", str(frontend_abs),
                    "--replay-data", str(resolve_path(None, "replay_data")),

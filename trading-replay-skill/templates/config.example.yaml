@@ -1,3 +1,17 @@
+# 工作区根目录（强烈建议显式绝对路径）。snapshot/replay_data/replay_outputs
+# 以及相对的 data_dir/frontend_data_dir 都以它为基准；未配置时回落到
+# REPLAY_WORKSPACE 环境变量，再回落到当前工作目录。
+# 写保护：workspace 及所有写目标都不得位于任何本机策略 path 之下。
+workspace: /path/to/replay-workspace
+
+# K线根目录（可选）：绝对路径，或相对 workspace。默认必须位于 workspace 内
+# （软链会按 realpath 校验）；绝不可指向实盘 data/klines* 目录。
+data_dir: data/klines
+
+# 允许 data_dir 位于 workspace 之外（如本机独立 K 线盘）。仍禁止落在任何
+# 本机策略 path 之下；等价于 CLI 的 --allow-external-data-dir。
+allow_external_data_dir: false
+
 # 看板数据输出根目录（可选）。非空时 replay 结束后自动生成
 # {frontend_data_dir}/{YYYYMMDD}/...；留空则跳过 Phase 7
 frontend_data_dir: ""
@@ -13,27 +27,45 @@ frontend_include_unfilled: false
 # 如 ["new_obv_probe"]。
 replay_extra: []
 
+# ── 一进程一策略、多进程共用同一仓库（Rust）────────────────────────────
+# 同一 path 下多个进程时：
+#   folder      必填且唯一（快照/输出目录名）；未填时同名仓库会自动拼
+#               `{basename}_{key}` 区分
+#   state_path  指向各进程独立的运行状态根，缺省 data/state；
+#               其中与 config/<group>/ 同名的段用于优先选中该组配置
+#   data_dir    可省略：按 state_path 自动推导 <path>/data/klines_<account>
+#               （引擎原生嵌套格式，只读、不触发 rename）；不存在则回退全局
+#               也可在 entry 上显式覆盖
+#   引擎配置按 config/<group>/<strategy>/strategy.yaml 自动识别，无需手填
 product:
-  strategy_name1:
+  account_a:
     host: 127.0.0.1
-    path: /path/to/{strategy_name}
-  strategy_name2:
+    path: /path/to/workspace/multi_process_repo
+    folder: repo_process_a
+    state_path: data/process_a/state
+    lang: rust
+  account_b:
     host: 127.0.0.1
-    path: /path/to/{strategy_name}
+    path: /path/to/workspace/multi_process_repo
+    folder: repo_process_b
+    state_path: data/process_b/state
+    lang: rust
+  account_c:
+    host: 127.0.0.1
+    path: /path/to/workspace/multi_process_repo
+    folder: repo_process_c
+    state_path: data/process_c/state
+    lang: rust
 
-paper:
-  strategy_name2:
-    host: 127.0.0.1
-    path: /path/to/{strategy_name}
-  strategy_name3:
-    host: 127.0.0.1
-    path: /path/to/{strategy_name}
-
-smoking:
-  strategy_name4:
-    host: 127.0.0.1
-    path: /path/to/{strategy_name}
-  strategy_name5:
-    host: 127.0.0.1
-    path: /path/to/{strategy_name}
-  
+# ── 常规单策略示例 ─────────────────────────────────────────────────────
+# paper:
+#   strategy_name2:
+#     host: user@1.2.3.4
+#     path: /home/trader/strategyB
+#     lang: rust
+#
+# smoking:
+#   strategy_name3:
+#     host: user@1.2.3.4
+#     path: /home/trader/strategyC
+#     lang: python

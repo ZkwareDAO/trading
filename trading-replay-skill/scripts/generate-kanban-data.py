@@ -1843,6 +1843,28 @@ ENV_WORKSPACE = os.environ.get("REPLAY_WORKSPACE")
 # replay.py 调用本脚本时会显式传入所有路径，不依赖此默认值。
 DEFAULT_WORKSPACE = Path(ENV_WORKSPACE) if ENV_WORKSPACE else Path.cwd()
 
+LOCAL_HOSTS = {"", "127.0.0.1", "localhost", "::1"}
+
+
+def _source_roots_from_config(config_path: str) -> List[Path]:
+    """从 config.yaml 读取本机策略源目录（用于禁止回写实盘仓库）。"""
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    roots: List[Path] = []
+    for model in ("product", "paper", "smoking"):
+        for _name, entry in (cfg.get(model) or {}).items():
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            if str(entry.get("host", "")).strip() in LOCAL_HOSTS:
+                roots.append(Path(str(entry["path"])).expanduser().resolve())
+    return roots
+
+
+def _ensure_not_under_sources(out_dir: str, roots: List[Path]) -> None:
+    real = Path(out_dir).expanduser().resolve()
+    for root in roots:
+        if real == root or root in real.parents:
+            raise SystemExit(f"❌ 输出目录位于策略源目录内，拒绝写入: {real} (source={root})")
+
 
 def list_replay_dates(replay_root: Path) -> List[str]:
     if not replay_root.is_dir():
@@ -1889,6 +1911,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help="K线根目录（OPEN 仓位浮动盈亏 mark 价）")
     p.add_argument("--out", default=str(DEFAULT_WORKSPACE / "frontend-data"),
                    help="frontend-data 输出根目录")
+    p.add_argument("--config", default=None,
+                   help="可选 config.yaml：禁止把 frontend-data 写进其中本机策略源目录")
 
     p.add_argument("--display-names", default=None,
                    help="策略显示名映射 JSON：{\"strategy\": \"中文名\"}")
@@ -1909,6 +1933,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.config:
+        _ensure_not_under_sources(args.out, _source_roots_from_config(args.config))
     dates = resolve_dates(args)
     if not dates:
         log(f"未找到待处理日期（replay_data={args.replay_data}）")

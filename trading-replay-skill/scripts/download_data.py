@@ -484,6 +484,46 @@ NON_BINANCE_EXCHANGES = {
 }
 
 
+LOCAL_HOSTS = {"", "127.0.0.1", "localhost", "::1"}
+
+
+def resolve_workspace(cli_workspace):
+    """统一工作区：--workspace → REPLAY_WORKSPACE → 当前目录。"""
+    raw = str(cli_workspace or "").strip()
+    if not raw:
+        raw = os.environ.get("REPLAY_WORKSPACE", "").strip()
+    return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
+
+
+def source_roots_from_config(config_path):
+    """从 config.yaml 读取本机策略源目录（用于禁止回写实盘仓库）。"""
+    import yaml
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+    roots = []
+    for model in ("product", "paper", "smoking"):
+        for _name, entry in (cfg.get(model) or {}).items():
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            if str(entry.get("host", "")).strip() not in LOCAL_HOSTS:
+                continue
+            roots.append(Path(str(entry["path"])).expanduser().resolve())
+    return roots
+
+
+def ensure_safe_data_dir(data_dir, workspace, roots, allow_external=False):
+    """K 线写入目录必须位于 workspace 内，且不得落在本机策略源目录。"""
+    real = Path(data_dir).expanduser().resolve()
+    for root in roots:
+        if real == root or root in real.parents:
+            sys.exit(f"❌ K线目录位于策略源目录内，拒绝写入: {real} (source={root})")
+    ws = Path(workspace).resolve()
+    if not allow_external and real != ws and ws not in real.parents:
+        sys.exit(f"❌ K线目录必须位于 workspace 内: {real} (workspace={ws})；"
+                 "如确需外部目录请加 --allow-external-data-dir，"
+                 "或在 config.yaml 设 allow_external_data_dir: true")
+    return real
+
+
 def main():
     ap = argparse.ArgumentParser(description="下载并合并 Binance 1m K线数据(UTC)")
     ap.add_argument("--symbols", default=None,
@@ -492,6 +532,12 @@ def main():
                     help="代币清单 YAML 文件路径（sync-exee.py 生成的 symbols.yaml），优先于 --symbols")
     ap.add_argument("--data-dir", default="./data/klines",
                     help="K线根目录（默认 ./data/klines，对齐 settings.csv_dir）")
+    ap.add_argument("--workspace", default=None,
+                    help="工作区根（默认 REPLAY_WORKSPACE 环境变量，再回落当前目录）")
+    ap.add_argument("--config", default=None,
+                    help="可选 config.yaml：禁止把 K 线写进其中本机策略源目录")
+    ap.add_argument("--allow-external-data-dir", action="store_true",
+                    help="允许 K 线目录位于 workspace 之外（仍禁止落在策略源目录内）")
     ap.add_argument("--start", default="20240101",
                     help="无本地数据时的回补起点 YYYYMMDD（默认 20240101）")
     args = ap.parse_args()
@@ -519,7 +565,17 @@ def main():
     if not symbols:
         print("✅ 清单中没有需要本下载器处理的 Binance 品种，跳过")
         sys.exit(0)
-    data_dir = Path(args.data_dir)
+    workspace = resolve_workspace(args.workspace)
+    roots = source_roots_from_config(args.config) if args.config else []
+    allow_external = args.allow_external_data_dir
+    if args.config:
+        import yaml
+        cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+        allow_external = allow_external or bool(cfg.get("allow_external_data_dir"))
+    data_dir = ensure_safe_data_dir(args.data_dir, workspace, roots,
+                                    allow_external=allow_external)
+    print(f"工作区(workspace): {workspace}")
+    print(f"K线目录(data_dir): {data_dir}")
     start = parse_date(args.start)
     now = datetime.now(timezone.utc)
 

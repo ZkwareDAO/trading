@@ -37,6 +37,7 @@
 """
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -95,20 +96,32 @@ def iter_strategies(config):
 
     lang 自动检测：config 中显式指定 lang 优先，否则通过 detect_lang() 自动判断。
     folder：代码快照目录名（本地），缺省取 path 的 basename；
-            多策略共用同一仓库（一进程一策略）时显式区分。
+            多策略共用同一仓库（一进程一策略）且未显式配 folder 时，
+            自动拼 `{basename}_{config key}`，避免快照目录互相覆盖（与 replay.py 同口径）。
     state_path：运行状态根（远程，相对 path 或绝对），缺省 data/state；
             一进程一策略、各自 --output-dir 时指向 data/{strat}/state。
     """
+    entries = []
     for model in MODEL_KEYS:
         strategies = config.get(model) or {}
         if not isinstance(strategies, dict):
             continue
         for name, cfg in strategies.items():
             if isinstance(cfg, dict) and cfg.get("path"):
-                lang = cfg.get("lang") or detect_lang(cfg["path"])
-                folder = (cfg.get("folder") or Path(cfg["path"]).name or name)
-                yield (name, cfg.get("host", ""), cfg["path"], lang, folder,
-                       cfg.get("state_path"))
+                entries.append((name, cfg))
+
+    base_counts = {}
+    for name, cfg in entries:
+        base = Path(str(cfg["path"])).name or name
+        base_counts[base] = base_counts.get(base, 0) + 1
+
+    for name, cfg in entries:
+        base = Path(str(cfg["path"])).name or name
+        default_folder = f"{base}_{name}" if base_counts[base] > 1 else base
+        folder = cfg.get("folder") or default_folder
+        lang = cfg.get("lang") or detect_lang(cfg["path"])
+        yield (name, cfg.get("host", ""), cfg["path"], lang, folder,
+               cfg.get("state_path"))
 
 
 def collect_symbols(snapshot_base, config=None):
@@ -247,6 +260,32 @@ def is_local(host):
     return (host or "").strip() in LOCAL_HOSTS
 
 
+def resolve_workspace(config):
+    """统一工作区：config.workspace → REPLAY_WORKSPACE → 当前目录。"""
+    raw = str(config.get("workspace") or "").strip()
+    if not raw:
+        raw = os.environ.get("REPLAY_WORKSPACE", "").strip()
+    return Path(raw).expanduser().resolve() if raw else Path.cwd().resolve()
+
+
+def local_source_roots(config):
+    """本机策略源根目录；远端 host 不参与本地写保护。"""
+    roots = []
+    for _name, host, remote_path, _lang, _folder, _state in iter_strategies(config):
+        if is_local(host) and remote_path:
+            roots.append(Path(str(remote_path)).expanduser().resolve())
+    return roots
+
+
+def ensure_not_under_sources(path, label, roots):
+    """写目标不得落在任何本机策略源目录内（防止 rsync --delete 误伤实盘仓库）。"""
+    real = Path(path).expanduser().resolve()
+    for root in roots:
+        if real == root or root in real.parents:
+            sys.exit(f"❌ {label} 位于策略源目录内，拒绝写入: {real} (source={root})")
+    return real
+
+
 def rsync_pull(host, remote, local, excludes=None):
     """rsync 拉取 remote → local，排除指定目录
 
@@ -359,24 +398,26 @@ def main():
     day = parse_day(args.date)
     config = load_config(args.config)
 
-    # 路径基准：config.yaml 的 workspace（可选）；绝对路径直接用，相对路径以 workspace 为基准。
-    workspace_cfg = str(config.get("workspace") or "").strip()
-    workspace = Path(workspace_cfg).expanduser().resolve() if workspace_cfg else None
+    # 统一工作区：config.workspace → REPLAY_WORKSPACE → cwd；写目标不得落入策略源目录。
+    workspace = resolve_workspace(config)
+    source_roots = local_source_roots(config)
+    ensure_not_under_sources(workspace, "workspace", source_roots)
 
     def resolve_path(value, default_rel):
         if value:
             p = Path(value).expanduser()
-            if p.is_absolute() or workspace is None:
+            if p.is_absolute():
                 return p.resolve()
             return (workspace / p).resolve()
-        return (workspace / default_rel).resolve() if workspace else Path(default_rel).resolve()
+        return (workspace / default_rel).resolve()
 
-    if workspace:
-        print(f"  工作区(workspace): {workspace}")
+    print(f"  工作区(workspace): {workspace}")
 
     snapshot_base = resolve_path(args.snapshot_dir, "snapshot") / day
+    ensure_not_under_sources(snapshot_base, "快照输出目录", source_roots)
     snapshot_base.mkdir(parents=True, exist_ok=True)
     data_base = resolve_path(args.data_dir, "replay_data") / day
+    ensure_not_under_sources(data_base, "replay_data 输出目录", source_roots)
     data_base.mkdir(parents=True, exist_ok=True)
 
     print(f"=== sync-exee 开始，日期 {day} ===")

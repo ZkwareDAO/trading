@@ -143,8 +143,12 @@ python3 sync-exee.py --date 20260807 --config config.yaml
 - **代币来源**：读 Phase 3 生成的 `snapshot/{day}/symbols.yaml`（已去重）。
 
 ```bash
-python3 download_data.py --symbols-file ./snapshot/20260807/symbols.yaml --data-dir ./data/klines
+python3 download_data.py --symbols-file ./snapshot/20260807/symbols.yaml \
+  --data-dir ./data/klines --config ./config.yaml
 ```
+
+> `--data-dir` 必须位于 workspace 内，且不得落在本机策略源目录（`--config` 用于读取源目录做校验）；
+> 软链到实盘 `data/klines_*` 会按 realpath 被拒绝。确需外部目录显式加 `--allow-external-data-dir`。
 
 **具体操作项**：
 
@@ -200,7 +204,8 @@ python3 replay.py --date 20260807 --config config.yaml
 
 - 族名来源三合一：`history_positions/{runtime}/` 目录名、`state/{day}/*.csv` 的 `strategy_name`、以及 `state/{day}/strategy_portfolio.csv` 的 `strategy_id`（`phase ∈ {running, liquidating}`、`deleted=0`）。
 - 组合账本是**策略实例注册表**：进程在跑就有一行，与是否下单无关，因此「当天空仓、零信号的新上线策略」也能被正确纳入，不需要手工配置。
-- 匹配为单向前缀：配置目录名须以运行族名开头（`new_obv_probe` 在跑不会把 `new_obv` 拉进来）。
+- 配置识别支持两层：`config/<group>/<strategy>/strategy.yaml`（一进程一策略）与一层 `config/<strategy>/strategy.yaml` 均可；匹配用 `strategy_type`/`strategy_id` 的**策略族名**（`demo:main` → `demo`），不再依赖配置组目录名（`account_a`）。
+- 同仓同时存在扁平基线（如 `config/<strategy>/`）时，优先使用 `state_path` 中与配置组同名的段，避免抢跑实盘基线。
 - `replay_extra`（可选，config.yaml 顶层字符串列表）仅是极端兜底：当某策略确实在跑，但组合账本与运行留痕都没同步到（如 `state_path` 配错/当日首次 flush 前）时，手工填其 `config/{dir}` 目录名强制纳入。填名字需精确匹配（忽略大小写、自动 strip），不参与前缀匹配。
 
 ---
@@ -304,12 +309,14 @@ frontend-data/                            ← 看板数据（generate-kanban-dat
 ## config.yaml 结构
 
 ```yaml
-# 工作区根目录（可选）。设置后 snapshot/replay_data/replay_outputs
-# 以及相对的 data_dir/frontend_data_dir 都以它为基准
+# 工作区根目录（建议显式绝对路径）。未配置时回落 REPLAY_WORKSPACE 环境变量，
+# 再回落当前工作目录。所有写目标不得位于任何本机策略 path 之下。
 workspace: /path/to/replay-workspace
 
-# K线根目录（可选）：绝对路径，或相对 workspace
+# K线根目录（可选）：绝对路径，或相对 workspace；默认必须位于 workspace 内。
 data_dir: data/klines
+# 允许 data_dir 位于 workspace 外（仍禁止落在本机策略源目录）。
+allow_external_data_dir: false
 
 # 看板输出根目录（可选）：绝对路径，或相对 workspace；留空则跳过 Phase 7
 frontend_data_dir: frontend-data
@@ -319,6 +326,13 @@ product:                # 实盘
     host: user@1.2.3.4
     path: /home/trader/strategyA
     lang: python          # python（默认）| rust
+  # 一进程一策略、多进程共用同一仓库（Rust）：folder/state_path 各自区分
+  account_a:
+    host: 127.0.0.1
+    path: /home/trader/multi_process_repo
+    folder: repo_process_a
+    state_path: data/process_a/state
+    lang: rust
 paper:                  # 纸上交易
   strategy_name2:
     host: user@1.2.3.4
@@ -333,11 +347,25 @@ smoking:                # 模拟盘
 
 | 字段 | 说明 |
 |------|------|
-| `data_dir` | 可选，顶层 K 线根目录；默认 `./data/klines`。Python 回测通过软链接入快照，Rust 直接作为 `--data-dir` |
+| `workspace` | 可选，工作区根（建议绝对路径）；未配置时依次回落 `REPLAY_WORKSPACE`、cwd |
+| `data_dir` | 可选，顶层 K 线根目录；默认 `data/klines`。Python 回测通过软链接入快照，Rust 直接作为 `--data-dir` |
 | 顶层 key | model 类型：`product`/`paper`/`smoking` |
 | 策略名 key | 策略标识，同时作为 `data/` 子目录的 strategy_id |
-| `host` | `user@ip` 或 ssh 别名，端口/密钥走 `~/.ssh/config` |
-| `path` | 实盘项目根目录，basename 即快照文件夹名 |
+| `host` | `user@ip` 或 ssh 别名；`127.0.0.1`/`localhost` 走本地 rsync |
+| `path` | 实盘项目根目录，basename 即快照文件夹名；同仓多策略时用 `folder` 区分 |
+| `folder` | 可选，快照/输出目录名；同 basename 多 strategy 未填时自动用 `{basename}_{key}` |
+| `state_path` | 可选，运行状态根（相对 `path` 或绝对）；一进程一策略指向各自 `data/live_*/state` |
+| `data_dir`（entry 级） | 可选，该进程自己的 K 线根；省略时按约定推导 `<path>/data/klines_<account>`（嵌套原生，只读），不存在回退全局 |
+| `lang` | 可选，`rust`/`python`；缺省按 `path` 内容自动检测 |
+
+> **写保护（硬护栏）**：`replay.py`/`sync-exee.py`/`download_data.py` 会校验所有写目标
+> （workspace、data_dir、snapshot、replay_data、replay_outputs、frontend-data）不得落在
+> 任何**本机**策略 `path` 之下；`data_dir` 默认必须位于 workspace 内。例外：若某个 K 线目录
+> 位于策略源目录内，则仅当其中没有任何扁平 `1m/*_1m.csv`（即纯嵌套原生格式）时允许只读，
+> 否则拒绝（引擎读到扁平文件会 rename 写回实盘）。软链按 `realpath` 解析，
+> 因此软链到实盘 K 线目录同样会被拒绝。确需外部 K 线目录时，在 config.yaml 设
+> `allow_external_data_dir: true`（等价于 CLI `--allow-external-data-dir`）
+> （仍禁止落在策略源目录）。在实盘机器本地部署时，把实盘仓库只当 rsync 源，K 线写入 workspace 副本。
 
 > **lang 自动检测**：无需手动配置。sync-exee.py 和 replay.py 会根据 `path` 指向的项目根目录自动判断语言类型：
 > - 存在 `Cargo.toml` → Rust 策略（拉取 `data/state/{day}/*.csv` + `data/state/history_positions/`，排除 `target/`，用 `cargo run -- backtest` 回测）
@@ -370,7 +398,7 @@ python3 sync-exee.py [--date YYYYMMDD] [--config config.yaml] [--snapshot-dir ./
 ### replay.py — 每日回放回测
 
 ```bash
-python3 replay.py [--date YYYYMMDD] [--config config.yaml] [--snapshot-dir ./snapshot] [--output-dir ./replay_outputs] [--start YYYYMMDD] [--end YYYYMMDD] [--data-dir DIR] [--frontend-out DIR]
+python3 replay.py [--date YYYYMMDD] [--config config.yaml] [--snapshot-dir ./snapshot] [--output-dir ./replay_outputs] [--start YYYYMMDD] [--end YYYYMMDD] [--data-dir DIR] [--frontend-out DIR] [--allow-external-data-dir]
 ```
 
 | 参数 | 默认 | 说明 |
@@ -381,8 +409,9 @@ python3 replay.py [--date YYYYMMDD] [--config config.yaml] [--snapshot-dir ./sna
 | `--output-dir` | `<workspace>/replay_outputs` | 回测结果根目录 |
 | `--start` | = date | 回测开始日期 |
 | `--end` | = date | 回测结束日期 |
-| `--data-dir` | `config.yaml` 的 `data_dir`（相对 `workspace`）→ `<workspace>/data/klines` | K 线根目录 |
+| `--data-dir` | `config.yaml` 的 `data_dir`（相对 `workspace`）→ `<workspace>/data/klines` | K 线根目录（须在 workspace 内） |
 | `--frontend-out` | `config.yaml` 的 `frontend_data_dir`（相对 `workspace`） | 看板输出根目录；非空则自动生成 |
+| `--allow-external-data-dir` | 关 | 允许 K 线目录在 workspace 外（仍禁止落在策略源目录） |
 
 ### generate-kanban-data.py — 看板数据生成（Phase 7）
 
@@ -398,6 +427,7 @@ python3 generate-kanban-data.py [--date YYYYMMDD | --start YYYYMMDD --end YYYYMM
 | `--snapshot` | `$REPLAY_WORKSPACE/snapshot` | 代码快照（引擎/杠杆/meta 来源） |
 | `--klines` | `$REPLAY_WORKSPACE/data/klines` | K线（OPEN 仓位 mark 价） |
 | `--out` | `$REPLAY_WORKSPACE/frontend-data` | frontend-data 输出根目录 |
+| `--config` | 无 | 可选 config.yaml：禁止输出目录落在本机策略源目录内 |
 | `--batch-gap` | 1800 | 同策略回放批次聚簇间隔（秒），决定 sweep/batch_id |
 | `--time-window` | 600 | 信号对比时间窗口（秒） |
 | `--run` | all | all=同日全部批次（样例语义）；latest=每标的仅最新 |
